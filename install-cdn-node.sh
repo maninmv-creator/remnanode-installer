@@ -208,6 +208,8 @@ elif os.environ['PROVIDER']=='yandex':
 Создайте CDN-ресурс с этой группой, HTTPS к источнику, Host и SNI {d['ORIGIN']}.
 Укажите {d['CDN']} и сертификат из Certificate Manager.
 Создайте CNAME на выданный адрес *.topology.gslb.yccdn.ru.
+Рекомендуется HTTPS к источнику. HTTP:80 также поддерживается без редиректа;
+для HTTP укажите порт 80 в группе источников. Протокол и порт должны совпадать.
 Для XHTTP отключите кеш на {d['VPN_PATH']}, сохраните query string и заголовки XHTTP.
 Проверьте HTTPS источника и клиентского домена.
 https://yandex.cloud/ru/docs/cdn/
@@ -411,9 +413,9 @@ server {
  location / { try_files $uri $uri/ =404; add_header Cache-Control "no-cache" always; }
 }
 '''
-if d['PROVIDER']=='vk':
+if d['PROVIDER'] in ('vk','yandex'):
  # Serve the same site and protected XHTTP on HTTP origin and direct HTTPS.
- # Redirecting the HTTP origin to HTTPS creates a loop through VK CDN.
+ # HTTP upstreams must serve content directly, including Yandex HTTP origins.
  https=s[s.index('server {\n listen 443'):]
  shared=s[s.index(' server_tokens off;'):]
  s=('# Managed by install-cdn-node.sh\nserver {\n listen 80;\n server_name ORIGIN CDN;\n'
@@ -569,7 +571,7 @@ import pathlib,os,json,secrets,subprocess,urllib.request,socket,ipaddress
 state=pathlib.Path(__import__('sys').argv[1]);p=pathlib.Path(os.environ['NGINX_FILE']);original=p.read_text()
 path='/_remna_tg_probe_'+secrets.token_hex(12)
 location=' location = '+path+' { default_type text/plain; add_header Cache-Control "no-store" always; return 200 "$realip_remote_addr|'+('$http_x_real_ip' if os.environ['PROVIDER']=='selectel' else '$http_x_forwarded_for')+'\\n"; }\n'
-# Probe the actual origin protocol without trusting any new peer yet.
+# Probe both Yandex origin protocols without trusting any new peer yet.
 import re
 port=80 if os.environ['PROVIDER']=='vk' else 443
 scheme='http' if port==80 else 'https'
@@ -581,13 +583,17 @@ for m in re.finditer(r'\bserver\s*\{',original):
   elif original[i]=='}':depth-=1
   i+=1
  block=original[start:i]
- if re.search(r'listen\s+[^;]*\b'+str(port)+r'\b',block) and os.environ['ORIGIN'] in block:matches.append(start)
-if len(matches)!=1:raise SystemExit('Не удалось однозначно найти server источника на порту '+str(port))
+ ports=(80,443) if os.environ['PROVIDER']=='yandex' else (port,)
+ if any(re.search(r'listen\s+[^;]*\b'+str(n)+r'\b',block) for n in ports) and os.environ['ORIGIN'] in block:matches.append(start)
+expected=(1,2) if os.environ['PROVIDER']=='yandex' else (1,)
+if len(matches) not in expected:raise SystemExit('Не удалось найти server источника для проверки CDN: '+str(len(matches)))
 trusted=set()
 def curl(url,*args):
  return subprocess.check_output(['curl','--disable','-fsS','--retry','3','--retry-all-errors','--retry-delay','1','--retry-max-time','30','--connect-timeout','5','--max-time','15',*args,url],stderr=subprocess.DEVNULL).decode().strip()
 try:
- p.write_text(original[:matches[0]]+'\n'+location+original[matches[0]:]);subprocess.run(['nginx','-t'],check=True);subprocess.run(['systemctl','reload','nginx'],check=True)
+ updated=original
+ for offset in sorted(matches,reverse=True):updated=updated[:offset]+'\n'+location+updated[offset:]
+ p.write_text(updated);subprocess.run(['nginx','-t'],check=True);subprocess.run(['systemctl','reload','nginx'],check=True)
  origin=os.environ['ORIGIN'];cdn=os.environ['CDN']
  # systemctl reload is asynchronous: readiness is polled with a bounded timeout.
  import time
@@ -603,6 +609,8 @@ try:
  for edge in ips:
   normal=curl('https://'+cdn+path,'--resolve',cdn+':443:'+edge)
   forged=curl('https://'+cdn+path,'--resolve',cdn+':443:'+edge,'-H','X-Forwarded-For: 8.8.8.8, 1.1.1.1','-H','X-Real-IP: 8.8.4.4')
+  if normal.lstrip().startswith('<') or forged.lstrip().startswith('<'):
+   raise SystemExit('CDN вернул HTML вместо IP-проверки. Проверьте протокол источника, редиректы и кеш. Заголовки IP ещё не проверены.')
   a=normal.split('|');b=forged.split('|')
   def client(parts):
    if len(parts)!=2:return ''
@@ -709,7 +717,7 @@ is_vk=os.environ['PROVIDER']=='vk'
 if is_vk:text+='include /etc/nginx/remna-tg-mobile/vk-cdn-peers.conf;\n'
 pattern=r'(location\s+(?:\^~\s+)?'+re.escape(os.environ['VPN_PATH'])+r'\s*\{)'
 count=len(re.findall(pattern,original))
-if count not in ((1,2) if is_vk else (1,)):raise SystemExit('Неожиданное число VPN location: '+str(count))
+if count not in ((1,2) if os.environ['PROVIDER'] in ('vk','yandex') else (1,)):raise SystemExit('Неожиданное число VPN location: '+str(count))
 updated=original
 gate='\n  # remna-tg-mobile-gate\n'
 if is_vk:gate+='  if ($remna_vk_cdn_peer = 0) { return 403; }\n'
@@ -1001,7 +1009,7 @@ entries=[{'ip':ssh[0],'protocol':'tcp','port':port},{'ip':os.environ['PANEL_IP']
 trusted=state/'trusted-cdn.json'
 if trusted.exists():
  ips=json.loads(trusted.read_text())
- entries += [{'ip':x,'protocol':'tcp','port':80 if os.environ['PROVIDER']=='vk' else 443} for x in ips]
+ entries += [{'ip':x,'protocol':'tcp','port':origin_port} for x in ips for origin_port in ((80,443) if os.environ['PROVIDER']=='yandex' else ((80,) if os.environ['PROVIDER']=='vk' else (443,)))]
  if os.environ['PROVIDER']=='vk':(state/'rkn-cdn-peers.json').write_text(json.dumps(ips))
 p=pathlib.Path('/etc/rkn-guard/exceptions.json');p.parent.mkdir(exist_ok=True)
 old=json.loads(p.read_text()) if p.exists() else []
