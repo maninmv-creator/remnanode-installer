@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -105,6 +106,37 @@ class ConfigTests(unittest.TestCase):
             channels = json.loads(archive.read('assets/channels-misha.json'))
             self.assertTrue(all(c['hls'].startswith('https://') for c in channels))
         self.assertIn("ask choice 'Выбор' 1", SOURCE.split('choose_site() {')[1].split('deploy_site() {')[0])
+
+    @unittest.skipUnless(sys.platform != 'win32' and shutil.which('bash'), 'requires Linux bash')
+    def test_rkn_generated_commands_and_schedule(self):
+        # Generate the real service/wrapper into a temporary filesystem; mock only systemctl/binary.
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for name in ('etc/systemd/system', 'usr/local/sbin', 'usr/local/bin', 'locks'):
+                (directory / name).mkdir(parents=True, exist_ok=True)
+            section = SOURCE.split('\ninstall_rkn_updates() {', 1)[1].split('\ninstall_rkn_manager() {', 1)[0]
+            section = 'install_rkn_updates() {' + section
+            section = section.replace('/etc/', tmp + '/etc/').replace('/usr/local/', tmp + '/usr/local/').replace('/run/lock', tmp + '/locks')
+            command = 'source ' + shlex.quote(str(ROOT / 'install-cdn-node.sh')) + '\nsystemctl() { :; }\n' + section + '\ninstall_rkn_updates\n'
+            subprocess.run(['bash', '-c', command], check=True, capture_output=True, text=True)
+            fake = directory / 'usr/local/bin/rkn-guard'
+            fake.write_text('#!/usr/bin/env python3\nimport sys,json\nprint(json.dumps(sys.argv[1:]))\n')
+            fake.chmod(0o755)
+            wrapper = directory / 'usr/local/sbin/remna-cdn-rkn-refresh'
+            subprocess.run(['bash', '-n', str(wrapper)], check=True)
+            for flag, operation in (([], 'update'), (['--reapply'], 'full')):
+                result = subprocess.run(['bash', str(wrapper)] + flag, capture_output=True, text=True, check=True)
+                args = json.loads(result.stdout)
+                self.assertEqual(args[0], operation)
+                self.assertEqual(args.count('-u'), 5)
+                self.assertIn('--managed-lists', args)
+            (directory / 'etc/rkn-guard-sources.list').write_text('# custom list\n  https://example.com/list.txt  \n')
+            result = subprocess.run(['bash', str(wrapper)], capture_output=True, text=True, check=True)
+            args = json.loads(result.stdout)
+            self.assertEqual(args.count('-u'), 1)
+            self.assertEqual(args[-1], 'https://example.com/list.txt')
+            self.assertEqual((directory / 'etc/rkn-guard-update.conf').read_text(), 'hours=23:00\n')
+            self.assertIn('03:00:00 Asia/Barnaul', (directory / 'etc/systemd/system/rkn-guard-update.timer').read_text())
 
     @unittest.skipUnless(shutil.which('nginx') and shutil.which('openssl'), 'requires Linux nginx and openssl')
     def test_real_nginx_configuration(self):

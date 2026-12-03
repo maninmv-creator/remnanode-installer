@@ -296,7 +296,7 @@ HTTP 400 на пустой GET к XHTTP без сессии тоже норма�
 После смены CDN обновите доверенные IP через --verify-cdn и исключения rkn-guard при необходимости.
 Rkn-guard устанавливается только при ответе да на соответствующий вопрос.
 Меню управления — sudo rkn. Резервные копии — /var/lib/remna-tg-installer/backups.
-Ежедневное обновление в 03:00 по времени сервера: rkn-guard-update.timer.
+Ежедневное обновление в 03:00 по Барнаулу (23:00 МСК): rkn-guard-update.timer.
 Команда обновления явно сохраняет выбранные URL списков.
 
 10. СЕРТИФИКАТЫ И ПОВТОРНЫЙ ЗАПУСК
@@ -889,12 +889,24 @@ UNIT
 }
 
 install_rkn_updates() {
+ # The manager stores arbitrary hours in Moscow time; 23:00 MSK is 03:00 Barnaul.
+ printf 'hours=23:00\n' >/etc/rkn-guard-update.conf
+ chmod 600 /etc/rkn-guard-update.conf
  {
   printf '#!/usr/bin/env bash\nset -euo pipefail\n'
   declare -p RKN_URLS
   cat <<'SH'
 exec 9>/run/lock/remna-cdn-rkn-refresh.lock
 flock -w 240 9
+if [[ -f /etc/rkn-guard-sources.list ]]; then
+ RKN_URLS=()
+ while IFS= read -r url || [[ -n $url ]]; do
+  url=${url%%#*}
+  url="${url#"${url%%[![:space:]]*}"}"
+  url="${url%"${url##*[![:space:]]}"}"
+  [[ -z $url ]] || RKN_URLS+=("$url")
+ done </etc/rkn-guard-sources.list
+fi
 args=()
 for url in "${RKN_URLS[@]}"; do args+=(-u "$url"); done
 case "${1:-}" in
@@ -930,9 +942,9 @@ TimeoutStartSec=300
 UNIT
  cat >/etc/systemd/system/rkn-guard-update.timer <<'UNIT'
 [Unit]
-Description=Daily RKN lists update
+Description=Daily RKN lists update at 03:00 Barnaul
 [Timer]
-OnCalendar=*-*-* 03:00:00
+OnCalendar=*-*-* 03:00:00 Asia/Barnaul
 Persistent=true
 [Install]
 WantedBy=timers.target
@@ -942,11 +954,22 @@ UNIT
  systemctl enable --now rkn-guard-update.timer
 }
 
+install_rkn_manager() {
+ local manager; manager=$(mktemp "$STATE/rkn-manager.XXXXXX")
+ download "https://raw.githubusercontent.com/Flecksis/rkn-guard/$RKN_MANAGER/install.sh" "$manager"
+ bash -n "$manager"
+ install -m 755 "$manager" /opt/rkn-guard-manager.sh
+ printf '#!/usr/bin/env bash\nexec /opt/rkn-guard-manager.sh "$@"\n' >/usr/local/bin/rkn
+ chmod 755 /usr/local/bin/rkn
+ rm -f "$manager"
+}
+
 install_rkn() {
  [[ $(uname -m) == x86_64 ]] || die 'Закреплённый релиз rkn-guard в этой версии установщика рассчитан на amd64.'
  if command -v rkn-guard >/dev/null && [[ ! -f $STATE/rkn-installed ]]; then die 'Уже установлен внешний rkn-guard. Его конфигурация не изменена.'; fi
  if [[ -f $STATE/rkn-installed ]]; then
   [[ -x /usr/local/bin/rkn-guard ]] || die 'Отсутствует бинарный файл rkn-guard; сначала восстановите установку.'
+  install_rkn_manager
   install_rkn_updates
   systemctl start rkn-guard-update.service
   rkn-guard firewall-status
@@ -963,12 +986,8 @@ PY
  download "https://github.com/Flecksis/rkn-guard/releases/download/$RKN_VERSION/rkn-guard-linux-amd64" "$tmp/rkn-guard"
  printf '%s  %s\n' "$RKN_SHA" "$tmp/rkn-guard" | sha256sum -c -
  chmod 755 "$tmp/rkn-guard"; "$tmp/rkn-guard" --version
- download "https://raw.githubusercontent.com/Flecksis/rkn-guard/$RKN_MANAGER/install.sh" "$tmp/manager.sh"
- bash -n "$tmp/manager.sh"
  install -m 755 "$tmp/rkn-guard" /usr/local/bin/rkn-guard
- install -m 755 "$tmp/manager.sh" /opt/rkn-guard-manager.sh
- printf '#!/usr/bin/env bash\nexec /opt/rkn-guard-manager.sh "$@"\n' >/usr/local/bin/rkn
- chmod 755 /usr/local/bin/rkn
+ install_rkn_manager
  rkn-guard firewall-select nftables
  export PANEL_IP NODE_PORT BACKEND_PORT PROVIDER
  python3 - "$STATE" <<'PY'
