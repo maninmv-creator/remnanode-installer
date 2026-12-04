@@ -4,7 +4,7 @@
 # Optional scanner protection: Flecksis/rkn-guard (MIT), pinned release.
 set -Eeuo pipefail
 umask 077
-INSTALLER_VERSION=1.2.2
+INSTALLER_VERSION=1.2.3
 PROVIDER=vk
 # Retain existing state and service paths for Yandex/Selectel installations.
 STATE=/var/lib/remna-tg-installer
@@ -217,6 +217,9 @@ elif os.environ['PROVIDER']=='yandex':
 для HTTP укажите порт 80 в группе источников. Протокол и порт должны совпадать.
 Для XHTTP отключите кеш на {d['VPN_PATH']}, сохраните query string и заголовки XHTTP.
 Проверьте HTTPS источника и клиентского домена.
+Фильтр доверяет только официальным IPv4 Yandex CDN и проверяет адрес посредника.
+Адреса CDN обновляются ежедневно; при ошибке остаётся предыдущий рабочий список.
+https://tech.cdn.yandex.net/prefixes/yc.json
 https://yandex.cloud/ru/docs/cdn/
 """
 text=f"""REMNAWAVE + {os.environ["PROVIDER"].upper()} CDN — ПОЛНАЯ ИНСТРУКЦИЯ
@@ -299,7 +302,7 @@ HTTP 400 на пустой GET к XHTTP без сессии тоже норма�
 Это отдельная фильтрация прямых входящих соединений по спискам IPv4/IPv6.
 За CDN firewall видит IP узла CDN, а не IP посетителя.
 Правила RKN не заменяют мобильный фильтр Nginx и не гарантируют защиту от блокировок.
-Исключения: текущий SSH-клиент, панель на управляющем порту и узлы CDN:{80 if os.environ['PROVIDER']=='vk' else 443}.
+Исключения: текущий SSH-клиент, панель на управляющем порту и узлы CDN:{'80 и 443' if os.environ['PROVIDER']=='yandex' else (80 if os.environ['PROVIDER']=='vk' else 443)}.
 После смены CDN обновите доверенные IP через --verify-cdn и исключения rkn-guard при необходимости.
 Rkn-guard устанавливается только при ответе да на соответствующий вопрос.
 Меню управления — sudo rkn. Резервные копии — /var/lib/remna-tg-installer/backups.
@@ -715,7 +718,7 @@ PY
 verify_cdn() {
  adopt_settings || return $?
  check_cdn_tls || return $?
- if [[ $PROVIDER == vk ]]; then install_vk_cdn_helper || return $?; fi
+ if [[ $PROVIDER == vk || $PROVIDER == yandex ]]; then install_vk_cdn_helper || return $?; fi
  export ORIGIN CDN VPN_PATH NGINX_FILE PROVIDER VK_CDN_IPS_URL
  python3 - "$STATE" <<'PY'
 import pathlib,os,json,secrets,subprocess,urllib.request,socket,ipaddress
@@ -854,9 +857,9 @@ try:
    if not parsed.is_global or peer==ip:raise SystemExit('Источник не видит отдельный публичный адрес CDN.')
    trusted.add(peer)
  if not trusted:raise SystemExit('Не определены адреса CDN.')
- if os.environ['PROVIDER']=='vk':
-  official=set(json.loads(subprocess.check_output(['/usr/local/bin/update-remna-vk-cdn-ips','--print-ips'])))
-  if not trusted.issubset(official):raise SystemExit('Адрес CDN отсутствует в официальном списке VK; доверие не изменено.')
+ if os.environ['PROVIDER'] in ('vk','yandex'):
+  official=set(json.loads(subprocess.check_output(['/usr/local/bin/update-remna-'+os.environ['PROVIDER']+'-cdn-ips','--print-ips'])))
+  if not trusted.issubset(official):raise SystemExit('Адрес CDN отсутствует в официальном списке '+os.environ['PROVIDER']+'; доверие не изменено.')
   trusted=official
  if os.environ['PROVIDER']=='selectel':
   policy=state/'cdn-ip-policy.json'
@@ -877,7 +880,7 @@ PY
 
 install_filter() {
  adopt_settings
- if [[ $PROVIDER == selectel ]]; then ensure_selectel_worker_timeout; fi
+ if [[ $PROVIDER == selectel || $PROVIDER == yandex ]]; then ensure_selectel_worker_timeout; fi
  info "Создайте CDN и сертификат для $CDN по NEXT-STEPS.txt. Кеш VPN должен быть выключен."
  if [[ ${1:-} != --verified && ${1:-} != --verified-peers ]]; then
   confirm 'CDN уже настроен и сайт по клиентскому домену открывается?' || { info 'Фильтр пока не включён. Повторите установку после настройки CDN.'; return; }
@@ -954,7 +957,8 @@ backup=state/'backups'/('mobile-'+datetime.datetime.now(datetime.timezone.utc).s
 conf=pathlib.Path('/etc/nginx/conf.d/20-remna-tg-mobile.conf');prev=conf.read_text() if conf.exists() else None
 trust=pathlib.Path('/etc/nginx/remna-tg-mobile/trusted-realip.conf');oldtrust=trust.read_text() if trust.exists() else None
 is_selectel=os.environ['PROVIDER']=='selectel'
-peers=trust.with_name('selectel-cdn-peers.conf' if is_selectel else 'vk-cdn-peers.conf');oldpeers=peers.read_text() if peers.exists() else None
+is_yandex=os.environ['PROVIDER']=='yandex'
+peers=trust.with_name('selectel-cdn-peers.conf' if is_selectel else ('yandex-cdn-peers.conf' if is_yandex else 'vk-cdn-peers.conf'));oldpeers=peers.read_text() if peers.exists() else None
 ips=json.loads((state/'trusted-cdn.json').read_text())
 trusttext='# Verified CDN addresses only.\n'+''.join('set_real_ip_from '+ip+';\n' for ip in ips)+'real_ip_header X-Forwarded-For;\nreal_ip_recursive on;\n'
 selectel_map=''
@@ -979,15 +983,19 @@ if is_selectel:
  text+='log_format remna_selectel_peer_only "$realip_remote_addr\\n$remna_selectel_last_hop";\n'
 is_vk=os.environ['PROVIDER']=='vk'
 if is_vk:text+='include /etc/nginx/remna-tg-mobile/vk-cdn-peers.conf;\n'
+if is_yandex:text+='include /etc/nginx/remna-tg-mobile/yandex-cdn-peers.conf;\n'
 pattern=r'(location\s+(?:\^~\s+)?'+re.escape(os.environ['VPN_PATH'])+r'\s*\{)'
 count=len(re.findall(pattern,original))
 if count not in ((1,2) if os.environ['PROVIDER'] in ('vk','yandex') else (1,)):raise SystemExit('Неожиданное число VPN location: '+str(count))
 updated=original
 gate='\n  # remna-tg-mobile-gate\n'
 if is_vk:gate+='  if ($remna_vk_cdn_peer = 0) { return 403; }\n'
+if is_yandex:gate+='  if ($remna_yandex_cdn_peer = 0) { return 403; }\n'
 if is_selectel:gate+='  if ($remna_selectel_peer = 0) { return 403; }\n'
 gate+='  if ($remna_tg_mobile_allowed = 0) { return 403; }'
 updated=re.sub(pattern+r'(?!\s*# remna-tg-mobile-gate)',lambda m:m.group(0)+gate,original)
+if is_yandex:
+ updated=re.sub(r'(# remna-tg-mobile-gate\n)(?![ \t]*if \(\$remna_yandex_cdn_peer = 0\))',r'\g<1>  if ($remna_yandex_cdn_peer = 0) { return 403; }\n',updated)
 marker=' include /etc/nginx/remna-tg-mobile/trusted-realip.conf;'
 # Add one server-scoped include to each HTTP/HTTPS block, including partial installs.
 def add_include(m):
@@ -1007,6 +1015,7 @@ if is_selectel:
   updated=updated[:match.end()]+body+updated[end:]
 try:
  if is_vk:peers.write_text('geo $realip_remote_addr $remna_vk_cdn_peer {\n default 0;\n'+''.join(' '+ip+' 1;\n' for ip in ips)+'}\n');peers.chmod(0o644)
+ if is_yandex:peers.write_text('geo $realip_remote_addr $remna_yandex_cdn_peer {\n default 0;\n'+''.join(' '+ip+' 1;\n' for ip in ips)+'}\n');peers.chmod(0o644)
  if is_selectel:peers.write_text('geo $realip_remote_addr $remna_selectel_peer {\n default 0;\n'+''.join(' '+ip+' 1;\n' for ip in ips)+'}\n');peers.chmod(0o644)
  conf.write_text(text);conf.chmod(0o644);trust.write_text(trusttext);trust.chmod(0o644);p.write_text(updated)
  subprocess.run(['nginx','-t'],check=True);subprocess.run(['systemctl','reload','nginx'],check=True)
@@ -1021,7 +1030,7 @@ except Exception:
  raise
 print('Фильтр включён. Резервная копия:',backup)
 PY
- if [[ $PROVIDER == selectel ]]; then retire_stale_selectel_workers; fi
+ if [[ $PROVIDER == selectel || $PROVIDER == yandex ]]; then retire_stale_selectel_workers; fi
  [[ ${1:-} != --verified-peers ]] || return 0
  cat >/etc/systemd/system/remna-mobile-update.service <<'UNIT'
 [Unit]
@@ -1228,15 +1237,33 @@ PY
 }
 
 install_vk_cdn_helper() {
- cat >/usr/local/bin/update-remna-vk-cdn-ips <<'PY'
+ local helper=/usr/local/bin/update-remna-${PROVIDER}-cdn-ips
+ cat >"$helper" <<'PY'
 #!/usr/bin/env python3
-"""Refresh exact VK CDN peers; preserve the last working setup on failure."""
+"""Refresh official CDN peers; preserve the last working setup on failure."""
 import datetime,fcntl,ipaddress,json,os,pathlib,subprocess,sys,urllib.request
 
 STATE=pathlib.Path('/var/lib/remna-tg-installer')
-URL='https://api.lk.cdn.megafon.ru/cdn/public_ips_list'
+PROVIDER='yandex' if 'yandex' in pathlib.Path(sys.argv[0]).name else 'vk'
+URL='https://tech.cdn.yandex.net/prefixes/yc.json' if PROVIDER=='yandex' else 'https://api.lk.cdn.megafon.ru/cdn/public_ips_list'
 
 def parse_feed(data):
+ if PROVIDER=='yandex':
+  if not isinstance(data,dict) or not isinstance(data.get('prefixes'),list):raise ValueError('Некорректный официальный список Yandex CDN')
+  result=set();total=0
+  for value in data['prefixes']:
+   if not isinstance(value,str):raise ValueError('Префикс CDN должен быть строкой')
+   network=ipaddress.ip_network(value,strict=True)
+   if not network.is_global or network.is_multicast:raise ValueError('Ожидалась публичная сеть CDN: '+value)
+   if network.version==6:
+    if network.prefixlen<48:raise ValueError('Слишком широкая IPv6-сеть CDN')
+    continue  # This origin listens on IPv4; do not expand IPv6 /64 into hosts.
+   if network.prefixlen<24:raise ValueError('Слишком широкая IPv4-сеть CDN: '+value)
+   total+=network.num_addresses
+   if total>20000:raise ValueError('Слишком большой официальный список Yandex CDN')
+   result.update(str(address) for address in network)
+  if not 100<=len(result)<=10000:raise ValueError('Неожиданный размер списка Yandex CDN')
+  return sorted(result,key=lambda x:int(ipaddress.ip_address(x)))
  if not isinstance(data,dict) or any(not isinstance(data.get(k),list) for k in ('addresses','addresses_v6')):
   raise ValueError('Некорректный официальный список VK CDN')
  result=set()
@@ -1254,31 +1281,33 @@ def fetch():
  with urllib.request.urlopen(URL,timeout=30) as r:return parse_feed(json.load(r))
 
 def render_trust(ips):
- return '# Official VK CDN: '+URL+'\n'+''.join('set_real_ip_from '+x+';\n' for x in ips)+'real_ip_header X-Forwarded-For;\nreal_ip_recursive off;\n'
+ return '# Official '+PROVIDER+' CDN: '+URL+'\n'+''.join('set_real_ip_from '+x+';\n' for x in ips)+'real_ip_header X-Forwarded-For;\nreal_ip_recursive off;\n'
 
 def render_peers(ips):
- return 'geo $realip_remote_addr $remna_vk_cdn_peer {\n default 0;\n'+''.join(' '+x+' 1;\n' for x in ips)+'}\n'
+ return 'geo $realip_remote_addr $remna_'+PROVIDER+'_cdn_peer {\n default 0;\n'+''.join(' '+x+' 1;\n' for x in ips)+'}\n'
 
 def rkn_entries(existing,previous,ips):
  owned=set(previous)
- kept=[x for x in existing if not (x.get('ip') in owned and x.get('protocol')=='tcp' and x.get('port')==80)]
+ ports=(80,443) if PROVIDER=='yandex' else (80,)
+ kept=[x for x in existing if not (x.get('ip') in owned and x.get('protocol')=='tcp' and x.get('port') in ports)]
  for ip in ips:
-  item={'ip':ip,'protocol':'tcp','port':80}
-  if item not in kept:kept.append(item)
+  for port in ports:
+   item={'ip':ip,'protocol':'tcp','port':port}
+   if item not in kept:kept.append(item)
  return kept
 
 def refresh():
  config=json.loads((STATE/'config.json').read_text())
- if config.get('PROVIDER')!='vk':raise SystemExit('Обновление предназначено только для VK CDN')
+ if config.get('PROVIDER')!=PROVIDER:raise SystemExit('Не совпадает провайдер обновления CDN')
  ips=fetch();trusted=STATE/'trusted-cdn.json'
  old=json.loads(trusted.read_text()) if trusted.exists() else []
- if len(old)>=100 and len(ips)<len(old)*.8:raise ValueError('Список VK CDN резко уменьшился; прежний сохранён')
+ if len(old)>=100 and len(ips)<len(old)*.8:raise ValueError('Список '+PROVIDER+' CDN резко уменьшился; прежний сохранён')
  changes={trusted:json.dumps(ips).encode()}
  mobile=pathlib.Path('/etc/nginx/remna-tg-mobile')
  has_filter=pathlib.Path('/etc/nginx/conf.d/20-remna-tg-mobile.conf').exists()
  if has_filter:
   changes[mobile/'trusted-realip.conf']=render_trust(ips).encode()
-  changes[mobile/'vk-cdn-peers.conf']=render_peers(ips).encode()
+  changes[mobile/(PROVIDER+'-cdn-peers.conf')]=render_peers(ips).encode()
  reapply=False;nft_backup=None
  if (STATE/'rkn-installed').exists():
   tracking=STATE/'rkn-cdn-peers.json';previous=json.loads(tracking.read_text()) if tracking.exists() else []
@@ -1293,11 +1322,11 @@ def refresh():
    changes[firewall]=firewall.read_bytes()
  changed={p:v for p,v in changes.items() if not p.exists() or p.read_bytes()!=v}
  if not changed and not reapply:
-  print('Список VK CDN актуален:',len(ips));return
+  print('Список '+PROVIDER+' CDN актуален:',len(ips));return
  watched=set(changed)
  if reapply:watched.add(pathlib.Path('/etc/rkn-guard-firewall.json'))
  before={p:p.read_bytes() if p.exists() else None for p in watched}
- backup=STATE/'backups'/('vk-ips-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%f'))
+ backup=STATE/'backups'/(PROVIDER+'-ips-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%f'))
  backup.mkdir(parents=True,mode=0o700)
  for index,(p,data) in enumerate(before.items()):
   if data is not None:(backup/(str(index)+'-'+p.name)).write_bytes(data)
@@ -1316,36 +1345,37 @@ def refresh():
   if has_filter:
    subprocess.run(['nginx','-t'],check=True);subprocess.run(['systemctl','reload','nginx'],check=True)
   raise
- print('Обновлены точные адреса VK CDN:',len(ips),'Резервная копия:',backup)
+ print('Обновлены точные адреса '+PROVIDER+' CDN:',len(ips),'Резервная копия:',backup)
 
 def main():
  if sys.argv[1:]==['--print-ips']:print(json.dumps(fetch()));return
- if sys.argv[1:]:raise SystemExit('Использование: update-remna-vk-cdn-ips [--print-ips]')
+ if sys.argv[1:]:raise SystemExit('Использование: update-remna-'+PROVIDER+'-cdn-ips [--print-ips]')
  if os.geteuid()!=0:raise SystemExit('Запустите от root')
- with open('/run/lock/remna-vk-cdn-update.lock','w') as lock:
+ with open('/run/lock/remna-'+PROVIDER+'-cdn-update.lock','w') as lock:
   fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB);refresh()
 
 if __name__=='__main__':main()
 PY
- chmod 755 /usr/local/bin/update-remna-vk-cdn-ips
+ chmod 755 "$helper"
 }
 
 install_vk_cdn_updates() {
- [[ $PROVIDER == vk ]] || return 0
+ [[ $PROVIDER == vk || $PROVIDER == yandex ]] || return 0
  install_vk_cdn_helper
- cat >/etc/systemd/system/remna-vk-cdn-update.service <<'UNIT'
+ local unit=remna-${PROVIDER}-cdn-update helper=/usr/local/bin/update-remna-${PROVIDER}-cdn-ips
+ cat >/etc/systemd/system/$unit.service <<UNIT
 [Unit]
-Description=Refresh official VK CDN peer addresses
+Description=Refresh official $PROVIDER CDN peer addresses
 After=network-online.target nginx.service
 Wants=network-online.target
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/update-remna-vk-cdn-ips
+ExecStart=/usr/bin/flock -w 240 /run/lock/remna-tg-installer.lock $helper
 TimeoutStartSec=300
 UNIT
- cat >/etc/systemd/system/remna-vk-cdn-update.timer <<'UNIT'
+ cat >/etc/systemd/system/$unit.timer <<'UNIT'
 [Unit]
-Description=Daily refresh of official VK CDN peers
+Description=Daily refresh of official CDN peers
 [Timer]
 OnCalendar=*-*-* 01:30:00
 RandomizedDelaySec=5m
@@ -1353,8 +1383,8 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 UNIT
- /usr/local/bin/update-remna-vk-cdn-ips
- systemctl daemon-reload; systemctl enable --now remna-vk-cdn-update.timer
+ "$helper"
+ systemctl daemon-reload; systemctl enable --now "$unit.timer"
 }
 
 install_rkn_updates() {
@@ -1472,7 +1502,7 @@ trusted=state/'trusted-cdn.json'
 if trusted.exists():
  ips=json.loads(trusted.read_text())
  entries += [{'ip':x,'protocol':'tcp','port':origin_port} for x in ips for origin_port in ((80,443) if os.environ['PROVIDER']=='yandex' else ((80,) if os.environ['PROVIDER']=='vk' else (443,)))]
- if os.environ['PROVIDER']=='vk':(state/'rkn-cdn-peers.json').write_text(json.dumps(ips))
+ if os.environ['PROVIDER'] in ('vk','yandex'):(state/'rkn-cdn-peers.json').write_text(json.dumps(ips))
 p=pathlib.Path('/etc/rkn-guard/exceptions.json');p.parent.mkdir(exist_ok=True)
 old=json.loads(p.read_text()) if p.exists() else []
 for e in entries:
@@ -1568,7 +1598,7 @@ diagnostics() {
 }
 usage() {
  cat <<'HELP'
-Remnawave + CDN installer 1.2.2 — Yandex / VK Cloud / Selectel
+Remnawave + CDN installer 1.2.3 — Yandex / VK Cloud / Selectel
 Ubuntu 24.04 LTS, root, интерактивная SSH-сессия.
 Запуск: bash install-cdn-node.sh
 Также поддерживается bash <(curl -fsSL URL_ЭТОГО_ФАЙЛА).
@@ -1617,8 +1647,10 @@ main() {
    selectel_certificate_step; return ;;
   --rkn)
    [[ -f $CONFIG ]] || die 'Сначала настройте ноду через установщик.'
+   verify_cdn
+   if [[ -f /etc/nginx/conf.d/20-remna-tg-mobile.conf ]]; then install_filter --verified; fi
    install_rkn
-   if [[ $PROVIDER == vk ]]; then install_vk_cdn_updates; fi
+   if [[ $PROVIDER == vk || $PROVIDER == yandex ]]; then install_vk_cdn_updates; fi
    return ;;
   --verify-cdn)
    wait_for_cdn --check-ip
@@ -1626,7 +1658,7 @@ main() {
    if [[ -f /etc/nginx/conf.d/20-remna-tg-mobile.conf ]]; then install_filter --verified; fi
    sync_cdn_rkn_exceptions
    if [[ $PROVIDER == selectel && -f /etc/nginx/conf.d/20-remna-tg-mobile.conf ]]; then install_selectel_peer_updates; fi
-   if [[ $PROVIDER == vk ]]; then install_vk_cdn_updates; fi
+   if [[ $PROVIDER == vk || $PROVIDER == yandex ]]; then install_vk_cdn_updates; fi
    return ;;
  esac
  while true; do
