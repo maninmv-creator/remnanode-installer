@@ -569,6 +569,19 @@ verify_cdn() {
  python3 - "$STATE" <<'PY'
 import pathlib,os,json,secrets,subprocess,urllib.request,socket,ipaddress
 state=pathlib.Path(__import__('sys').argv[1]);p=pathlib.Path(os.environ['NGINX_FILE']);original=p.read_text()
+origin=os.environ['ORIGIN'];cdn=os.environ['CDN']
+def resolve_ipv4(name,role):
+ try:
+  result=sorted({r[4][0] for r in socket.getaddrinfo(name,443,socket.AF_INET,socket.SOCK_STREAM)})
+ except socket.gaierror:
+  hint=('Проверьте CNAME на домен, выданный вашим CDN-провайдером.' if role=='CDN' else 'Проверьте A-запись на публичный IPv4 этой ноды.')
+  raise SystemExit('DNS не вернул IPv4 для '+role+' '+name+'. '+hint+' Дождитесь обновления DNS и повторите --verify-cdn. Nginx и доверенные адреса не изменены.') from None
+ if not result:raise SystemExit('DNS вернул пустой список IPv4 для '+role+' '+name+'.')
+ return result
+# Validate DNS before adding a probe or reloading the live configuration.
+resolve_ipv4(origin,'источника')
+ips=resolve_ipv4(cdn,'CDN')
+if len(ips)>16:raise SystemExit('Неожиданный список IPv4 CDN: '+str(len(ips))+'. Проверка остановлена до изменения Nginx.')
 path='/_remna_tg_probe_'+secrets.token_hex(12)
 location=' location = '+path+' { default_type text/plain; add_header Cache-Control "no-store" always; return 200 "$realip_remote_addr|'+('$http_x_real_ip' if os.environ['PROVIDER']=='selectel' else '$http_x_forwarded_for')+'\\n"; }\n'
 # Probe both Yandex origin protocols without trusting any new peer yet.
@@ -604,8 +617,7 @@ try:
   except Exception:
    if time.monotonic()>=deadline:raise
    time.sleep(.25)
- ips=sorted({r[4][0] for r in socket.getaddrinfo(cdn,443,socket.AF_INET)})
- if not ips or len(ips)>16:raise SystemExit('Неожиданный список IPv4 CDN.')
+ # Use the IPv4 set validated before changing Nginx.
  for edge in ips:
   normal=curl('https://'+cdn+path,'--resolve',cdn+':443:'+edge)
   forged=curl('https://'+cdn+path,'--resolve',cdn+':443:'+edge,'-H','X-Forwarded-For: 8.8.8.8, 1.1.1.1','-H','X-Real-IP: 8.8.4.4')
