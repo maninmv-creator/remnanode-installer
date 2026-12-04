@@ -79,6 +79,7 @@ class ConfigTests(unittest.TestCase):
                 env = self.environment(provider, directory)
                 execute(blocks('write_nginx')[0], env=env)
                 (directory / 'trusted-cdn.json').write_text('["178.176.153.8"]')
+                (directory / 'cdn-ip-policy.json').write_text('{"provider":"selectel","header":"X-Forwarded-For","tail":1,"source_peers":["178.176.153.8"]}')
                 def mapped(value):
                     value = str(value)
                     return directory / value.lstrip('/') if value.startswith('/etc/') else real_path(value)
@@ -148,6 +149,7 @@ class ConfigTests(unittest.TestCase):
                 env = self.environment(provider, directory)
                 execute(blocks('write_nginx')[0], env=env)
                 (directory / 'trusted-cdn.json').write_text('["178.176.153.8"]')
+                (directory / 'cdn-ip-policy.json').write_text('{"provider":"selectel","header":"X-Forwarded-For","tail":1,"source_peers":["178.176.153.8"]}')
                 def mapped(value):
                     value = str(value)
                     return directory / value.lstrip('/') if value.startswith('/etc/') else real_path(value)

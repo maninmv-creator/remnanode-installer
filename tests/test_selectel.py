@@ -9,6 +9,7 @@ import shlex
 import ssl
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch, MagicMock
 
@@ -64,6 +65,105 @@ class DnsTests(unittest.TestCase):
 
 
 class TlsTests(unittest.TestCase):
+    def test_selectel_shield_chain_ignores_forged_x_real_ip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            config = directory / 'site.conf'
+            config.write_text('server { listen 443 ssl; server_name origin.example.com; location / { return 200; } }\n')
+            original = config.read_bytes()
+            def run(args, **kwargs):
+                if args[0] != 'curl':return subprocess.CompletedProcess(args, 0)
+                if args[-1].startswith('https://origin.example.com/'):
+                    return subprocess.CompletedProcess(args, 0, '13.143.129.166|||\n', '')
+                forwarded = '13.143.129.166, 151.236.112.29'
+                real = '13.143.129.166'
+                if 'X-Forwarded-For: 8.8.8.8, 1.1.1.1' in args:forwarded = '8.8.8.8, 1.1.1.1, ' + forwarded
+                if 'X-Real-IP: 8.8.4.4' in args:real = '8.8.4.4'
+                return subprocess.CompletedProcess(args, 0, '78.159.252.29|' + forwarded + '|' + real, '')
+            env = dict(ORIGIN='origin.example.com', CDN='cdn.example.com', NGINX_FILE=str(config), PROVIDER='selectel')
+            with patch('socket.getaddrinfo', return_value=[(2, 1, 6, '', ('151.236.112.29', 443))]), patch('subprocess.run', side_effect=run):
+                execute(blocks('verify_cdn')[0], [tmp], env)
+            policy = json.loads((directory / 'cdn-ip-policy.json').read_text())
+            self.assertEqual(policy['header'], 'X-Forwarded-For')
+            self.assertEqual(policy['tail'], 1)
+            self.assertEqual(policy['source_peers'], ['78.159.252.29'])
+            self.assertEqual(json.loads((directory / 'trusted-cdn.json').read_text()), ['78.159.252.29'])
+            self.assertEqual(config.read_bytes(), original)
+
+
+@unittest.skipUnless(os.name != 'nt' and shutil.which('nginx'), 'requires Linux nginx')
+class SelectelFilterIntegrationTests(unittest.TestCase):
+    def test_real_nginx_allows_client_and_rejects_spoofed_prefix_and_x_real_ip(self):
+        import http.server
+        import pathlib
+        import socket
+        import threading
+        import urllib.request
+        import urllib.error
+        real_path = pathlib.Path
+        seen = []
+        class Backend(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers.get('X-Real-IP'))
+                self.send_response(204)
+                self.end_headers()
+            def log_message(self, *args):pass
+        backend = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Backend)
+        thread = threading.Thread(target=backend.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                directory = real_path(tmp)
+                with socket.socket() as sock:
+                    sock.bind(('127.0.0.1', 0))
+                    port = sock.getsockname()[1]
+                site = directory / 'site.conf'
+                site.write_text('server {\n listen 127.0.0.1:'+str(port)+';\n location ^~ /vpn/ {\n proxy_pass http://127.0.0.1:'+str(backend.server_port)+';\n proxy_set_header X-Real-IP $remote_addr;\n proxy_set_header X-Forwarded-For $remote_addr;\n }\n}\n')
+                (directory / 'trusted-cdn.json').write_text('["127.0.0.1"]')
+                (directory / 'cdn-ip-policy.json').write_text('{"provider":"selectel","header":"X-Forwarded-For","tail":1,"source_peers":["127.0.0.1"]}')
+                def mapped(value):
+                    value = str(value)
+                    return directory / value.lstrip('/') if value.startswith('/etc/') else real_path(value)
+                for name in ('/etc/nginx/conf.d', '/etc/nginx/remna-tg-mobile'):
+                    mapped(name).mkdir(parents=True)
+                env = dict(PROVIDER='selectel', NGINX_FILE=str(site), VPN_PATH='/vpn/')
+                with patch('pathlib.Path', side_effect=mapped), patch('subprocess.run'):
+                    execute(blocks('install_filter')[-1], [tmp], env)
+                mapped('/etc/nginx/remna-tg-mobile/ranges.conf').write_text('1.1.1.1/32 1;\n')
+                global_config = mapped('/etc/nginx/conf.d/20-remna-tg-mobile.conf').read_text()
+                main = directory / 'nginx.conf'
+                text = 'pid '+str(directory / 'nginx.pid')+';\nerror_log stderr;\nevents {}\nhttp { access_log off;\n'+global_config+'\n'+site.read_text()+'\n}\n'
+                main.write_text(text.replace('/etc/nginx/', str(directory / 'etc/nginx') + '/'))
+                process = subprocess.Popen(['nginx', '-g', 'daemon off;', '-p', tmp+'/', '-c', str(main)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                try:
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    def get(forwarded, real=''):
+                        request = urllib.request.Request('http://127.0.0.1:'+str(port)+'/vpn/', headers={'X-Forwarded-For':forwarded,'X-Real-IP':real})
+                        try:
+                            with opener.open(request, timeout=2) as response:return response.status
+                        except urllib.error.HTTPError as error:return error.code
+                    deadline = time.monotonic()+5
+                    while True:
+                        try:
+                            allowed = get('8.8.8.8, 1.1.1.1, 151.236.112.29')
+                            break
+                        except urllib.error.URLError:
+                            if time.monotonic()>=deadline:raise
+                            time.sleep(.05)
+                    self.assertEqual(allowed, 204)
+                    self.assertEqual(seen[-1], '1.1.1.1')
+                    self.assertEqual(get('1.1.1.1, 8.8.8.8, 151.236.112.29', '1.1.1.1'), 403)
+                    self.assertEqual(get('8.8.8.8, 151.236.112.29', '1.1.1.1'), 403)
+                    self.assertEqual(get('', '1.1.1.1'), 403)
+                finally:
+                    process.terminate()
+                    process.communicate(timeout=5)
+        finally:
+            backend.shutdown()
+            backend.server_close()
+            thread.join(timeout=5)
+
+class CertificateTests(unittest.TestCase):
     def test_wrong_certificate_has_actionable_error(self):
         context = MagicMock()
         context.wrap_socket.side_effect = ssl.SSLCertVerificationError('hostname mismatch')
