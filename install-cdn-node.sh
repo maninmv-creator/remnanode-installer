@@ -4,7 +4,7 @@
 # Optional scanner protection: Flecksis/rkn-guard (MIT), pinned release.
 set -Eeuo pipefail
 umask 077
-INSTALLER_VERSION=1.2.1
+INSTALLER_VERSION=1.2.2
 PROVIDER=vk
 # Retain existing state and service paths for Yandex/Selectel installations.
 STATE=/var/lib/remna-tg-installer
@@ -123,6 +123,7 @@ d={k:os.environ[k] for k in ('ORIGIN','CDN','PANEL_IP','NODE_PORT','BACKEND_PORT
 extra={'xmux':{'cMaxReuseTimes':1000,'maxConcurrency':'16-32','maxConnections':0,'hKeepAlivePeriod':20,'hMaxRequestTimes':'600-900','hMaxReusableSecs':'1800-3000'},'seqKey':'offset','seqPlacement':'query','sessionIDKey':'sid','sessionIDPlacement':'query','uplinkDataKey':'X-Playback-Token','uplinkHTTPMethod':'GET','uplinkDataPlacement':'header','xPaddingKey':'q','xPaddingBytes':'48-256','xPaddingMethod':'tokenish','xPaddingObfsMode':True,'xPaddingPlacement':'query','noSSEHeader':False}
 if os.environ['PROVIDER']=='vk':
  extra={'xmux':copy.deepcopy(extra['xmux']),'uplinkHTTPMethod':'GET','uplinkDataPlacement':'header','uplinkDataKey':'X-Payload','scMaxEachPostBytes':4096,'noSSEHeader':True}
+if os.environ['PROVIDER']=='selectel':extra['scMaxEachPostBytes']=4096
 xs={'mode':'packet-up','path':d['VPN_PATH'],'extra':copy.deepcopy(extra)}
 profile={'log':{'loglevel':'warning'},'inbounds':[{'tag':d['TAG'],'listen':'127.0.0.1','port':int(d['BACKEND_PORT']),'protocol':'vless','settings':{'clients':[],'decryption':'none'},'sniffing':{'enabled':True,'destOverride':['http','tls'],'routeOnly':True},'streamSettings':{'network':'xhttp','security':'none','xhttpSettings':xs}}],'outbounds':[{'tag':'DIRECT','protocol':'freedom'},{'tag':'BLOCK','protocol':'blackhole'}],'routing':{'domainStrategy':'AsIs','rules':[{'type':'field','ip':['0.0.0.0/8','10.0.0.0/8','100.64.0.0/10','127.0.0.0/8','169.254.0.0/16','172.16.0.0/12','192.168.0.0/16','224.0.0.0/4','::/128','::1/128','fc00::/7','fe80::/10','ff00::/8'],'outboundTag':'BLOCK'},{'type':'field','protocol':['bittorrent'],'outboundTag':'BLOCK'}]}}
 host_extra=copy.deepcopy(extra);host_extra['path']=d['VPN_PATH']
@@ -732,7 +733,32 @@ def resolve_ipv4(name,role):
 resolve_ipv4(origin,'источника')
 ips=resolve_ipv4(cdn,'CDN')
 if len(ips)>16:raise SystemExit('Неожиданный список IPv4 CDN: '+str(len(ips))+'. Проверка остановлена до изменения Nginx.')
+required_edges=set(ips)
+if os.environ['PROVIDER']=='selectel':
+ # Test observed origin peers as HTTPS endpoints before trusting them. A matching
+ # certificate plus this random origin probe authenticates the additional CDN path.
+ candidates=set()
+ names=('selectel-peer-candidates.json',) if os.environ.get('SELECTEL_PEER_REFRESH')=='1' else ('trusted-cdn.json','selectel-peer-candidates.json')
+ for name in names:
+  file=state/name
+  if file.exists():candidates.update(json.loads(file.read_text()))
+ log=pathlib.Path('/var/log/nginx/remna-selectel-peers.log')
+ if log.exists() and os.environ.get('SELECTEL_PEER_REFRESH')!='1':
+  with log.open('rb') as stream:
+   stream.seek(max(0,log.stat().st_size-65536));lines=stream.read().decode(errors='replace').splitlines()
+  candidates.update(line.strip() for line in lines[-512:])
+ valid=[]
+ for candidate in candidates:
+  try:address=ipaddress.ip_address(candidate)
+  except ValueError:continue
+  if address.version==4 and address.is_global and not address.is_multicast:valid.append(str(address))
+ ips+=sorted(set(valid)-required_edges)[:32]
 path='/_remna_tg_probe_'+secrets.token_hex(12)
+persistent=False
+if os.environ['PROVIDER']=='selectel' and (state/'selectel-probe.json').exists():
+ saved=json.loads((state/'selectel-probe.json').read_text()).get('path','')
+ if __import__('re').fullmatch(r'/_remna_selectel_probe_[a-f0-9]{32}',saved) and ('location = '+saved+' {') in original:
+  path=saved;persistent=True
 location=' location = '+path+' { default_type text/plain; add_header Cache-Control "no-store" always; return 200 "$realip_remote_addr|$http_x_forwarded_for|$http_x_real_ip\\n"; }\n'
 # Probe both Yandex origin protocols without trusting any new peer yet.
 import re
@@ -750,7 +776,7 @@ for m in re.finditer(r'\bserver\s*\{',original):
  if any(re.search(r'listen\s+[^;]*\b'+str(n)+r'\b',block) for n in ports) and os.environ['ORIGIN'] in block:matches.append(start)
 expected=(1,2) if os.environ['PROVIDER']=='yandex' else (1,)
 if len(matches) not in expected:raise SystemExit('Не удалось найти server источника для проверки CDN: '+str(len(matches)))
-trusted=set();selectel_tail=None;selectel_header=None
+trusted=set();selectel_tail=None;selectel_header=None;selectel_tails=set()
 class ProbeError(RuntimeError):pass
 def curl(url,*args):
  result=subprocess.run(['curl','--disable','-fsS','--retry','3','--retry-all-errors','--retry-delay','1','--retry-max-time','30','--connect-timeout','5','--max-time','15',*args,url],capture_output=True,text=True)
@@ -759,9 +785,10 @@ def curl(url,*args):
   raise ProbeError('Проверка '+url+' не выполнена: curl '+str(result.returncode)+'. '+result.stderr.strip()+hint+' Конфигурация Nginx будет восстановлена.')
  return result.stdout.strip()
 try:
- updated=original
- for offset in sorted(matches,reverse=True):updated=updated[:offset]+'\n'+location+updated[offset:]
- p.write_text(updated);subprocess.run(['nginx','-t'],check=True);subprocess.run(['systemctl','reload','nginx'],check=True)
+ if not persistent:
+  updated=original
+  for offset in sorted(matches,reverse=True):updated=updated[:offset]+'\n'+location+updated[offset:]
+  p.write_text(updated);subprocess.run(['nginx','-t'],check=True);subprocess.run(['systemctl','reload','nginx'],check=True)
  origin=os.environ['ORIGIN'];cdn=os.environ['CDN']
  # systemctl reload is asynchronous: readiness is polled with a bounded timeout.
  import time
@@ -774,15 +801,21 @@ try:
    time.sleep(.25)
  # Use the IPv4 set validated before changing Nginx.
  for edge in ips:
-  normal=curl('https://'+cdn+path,'--resolve',cdn+':443:'+edge)
-  forged=curl('https://'+cdn+path,'--resolve',cdn+':443:'+edge,'-H','X-Forwarded-For: 8.8.8.8, 1.1.1.1','-H','X-Real-IP: 8.8.4.4')
+  limits=[] if edge in required_edges else ['--retry','0','--connect-timeout','3','--max-time','6']
+  try:
+   normal=curl('https://'+cdn+path,'--resolve',cdn+':443:'+edge,*limits)
+   forged=curl('https://'+cdn+path,'--resolve',cdn+':443:'+edge,*limits,'-H','X-Forwarded-For: 8.8.8.8, 1.1.1.1','-H','X-Real-IP: 8.8.4.4')
+  except ProbeError:
+   if edge in required_edges:raise
+   print('Дополнительный адрес не подтверждён TLS/запросом к origin:',edge);continue
   if normal.lstrip().startswith('<') or forged.lstrip().startswith('<'):
+   if edge not in required_edges:continue
    raise SystemExit('CDN вернул HTML вместо IP-проверки. Проверьте протокол источника, редиректы и кеш. Заголовки IP ещё не проверены.')
   a=normal.split('|');b=forged.split('|')
   if os.environ['PROVIDER']=='selectel':
    samples=[a,b]
    for header in ('X-Forwarded-For: 8.8.8.8, 1.1.1.1','X-Real-IP: 8.8.4.4'):
-    samples.append(curl('https://'+cdn+path,'--resolve',cdn+':443:'+edge,'-H',header).split('|'))
+    samples.append(curl('https://'+cdn+path,'--resolve',cdn+':443:'+edge,*limits,'-H',header).split('|'))
    if any(len(x)!=3 for x in samples):raise SystemExit('Неверный формат IP-проверки Selectel. Отключите кеш и изменение ответов на CDN.')
    try:
     chains=[[str(ipaddress.ip_address(part.strip())) for part in x[1].split(',')] for x in samples]
@@ -791,13 +824,21 @@ try:
    if chains and chains[0].count(ip)==1:
     tail=len(chains[0])-chains[0].index(ip)-1
     # Prefixes supplied by a visitor must not change the client position counted from the right.
-    if 0<=tail<=4 and all(len(chain)>tail and chain[-tail-1]==ip for chain in chains):candidates.append(('X-Forwarded-For',tail))
+    if 0<=tail<=4 and all(len(chain)>tail and chain[-tail-1]==ip and (tail==0 or chain[-tail:]==chains[0][-tail:]) for chain in chains):candidates.append(('X-Forwarded-For',tail))
    if all(x[2].strip()==ip for x in samples):candidates.append(('X-Real-IP',0))
    if not candidates:
     raise SystemExit('Selectel не передаёт IP, устойчивый к подмене. Обычный ответ: '+normal+'; с подставленными заголовками: '+forged+'. Фильтр не изменён. Проверьте заголовки источника и отключите кеш CDN.')
    header,tail=candidates[0]
-   if selectel_header is not None and (header,tail)!=(selectel_header,selectel_tail):raise SystemExit('Узлы Selectel передают разные IP-цепочки; фильтр не изменён.')
-   selectel_header,selectel_tail=header,tail
+   if selectel_header is not None and header!=selectel_header:raise SystemExit('Узлы Selectel передают разные IP-заголовки; фильтр не изменён.')
+   selectel_header=header
+   if selectel_tail is None:selectel_tail=tail
+   selectel_tails.add(tail)
+   if header=='X-Forwarded-For' and tail:
+    for hop in chains[0][-tail:]:
+     address=ipaddress.ip_address(hop)
+     if not address.is_global or address.is_multicast:raise SystemExit('Непубличный промежуточный узел Selectel; доверие не изменено.')
+     trusted.add(hop)
+   if edge not in required_edges:trusted.add(edge)
    for sample in samples:
     peer=ipaddress.ip_address(sample[0])
     if not peer.is_global or str(peer)==ip:raise SystemExit('Selectel не показал отдельный публичный адрес источника CDN.')
@@ -819,23 +860,30 @@ try:
   trusted=official
  if os.environ['PROVIDER']=='selectel':
   policy=state/'cdn-ip-policy.json'
-  policy.write_text(json.dumps({'provider':'selectel','header':selectel_header,'tail':selectel_tail,'source_peers':sorted(trusted)}));policy.chmod(0o600)
+  if os.environ.get('SELECTEL_PEER_REFRESH')=='1' and policy.exists():
+   previous=json.loads(policy.read_text())
+   if previous.get('header')!=selectel_header:raise SystemExit('Изменился заголовок Selectel. Автообновление остановлено до ручной проверки.')
+   trusted.update(previous.get('source_peers',[]))
+  policy.write_text(json.dumps({'provider':'selectel','header':selectel_header,'tail':selectel_tail,'tails':sorted(selectel_tails),'mode':'known-proxies','source_peers':sorted(trusted)}));policy.chmod(0o600)
  f=state/'trusted-cdn.json';f.write_text(json.dumps(sorted(trusted)));f.chmod(0o600)
  print('Проверка передачи реального IP пройдена. Доверенных адресов CDN:',len(trusted))
 except ProbeError as error:
  raise SystemExit(str(error)) from None
 finally:
- p.write_text(original);subprocess.run(['nginx','-t'],check=True);subprocess.run(['systemctl','reload','nginx'],check=True)
+ if not persistent:
+  p.write_text(original);subprocess.run(['nginx','-t'],check=True);subprocess.run(['systemctl','reload','nginx'],check=True)
 PY
 }
 
 install_filter() {
  adopt_settings
+ if [[ $PROVIDER == selectel ]]; then ensure_selectel_worker_timeout; fi
  info "Создайте CDN и сертификат для $CDN по NEXT-STEPS.txt. Кеш VPN должен быть выключен."
- if [[ ${1:-} != --verified ]]; then
+ if [[ ${1:-} != --verified && ${1:-} != --verified-peers ]]; then
   confirm 'CDN уже настроен и сайт по клиентскому домену открывается?' || { info 'Фильтр пока не включён. Повторите установку после настройки CDN.'; return; }
   verify_cdn
  fi
+ if [[ ${1:-} != --verified-peers ]]; then
  export MOBILE_SOURCE MOBILE_SHA
  python3 - <<'PY'
 import urllib.request,pathlib,hashlib,os
@@ -896,6 +944,7 @@ print('Мобильные IPv4-диапазоны:',len(unique))
 PY
  chmod 755 /usr/local/bin/update-remna-mobile-ranges
  /usr/local/bin/update-remna-mobile-ranges --build
+ fi
  export NGINX_FILE VPN_PATH PROVIDER
  python3 - "$STATE" <<'PY'
 import pathlib,os,json,sys,re,datetime,subprocess
@@ -915,12 +964,19 @@ if is_selectel:
   raise SystemExit('Отсутствует проверенная IP-политика Selectel. Выполните --verify-cdn.')
  if set(policy.get('source_peers',[]))!=set(ips):raise SystemExit('IP-политика Selectel устарела. Выполните --verify-cdn.')
  header='$http_x_forwarded_for' if policy['header']=='X-Forwarded-For' else '$http_x_real_ip'
- pattern_ip='(?:^|,)[[:space:]]*(?<remna_selectel_ipv4>[0-9]{1,3}(?:[.][0-9]{1,3}){3})[[:space:]]*(?:,[[:space:]]*[0-9A-Fa-f:.]+[[:space:]]*){'+str(policy['tail'])+'}$'
- selectel_map='map '+header+' $remna_selectel_client_ip {\n default 0.0.0.0;\n "~'+pattern_ip+'" $remna_selectel_ipv4;\n}\n'
+ ipv4='[0-9]{1,3}(?:[.][0-9]{1,3}){3}'
+ hops='(?:'+'|'.join(re.escape(ip).replace('\\.','[.]') for ip in sorted(ips))+')'
+ direct='^[[:space:]]*(?<remna_selectel_direct_ip>'+ipv4+')[[:space:]]*$'
+ chain='(?:^|,)[[:space:]]*(?<remna_selectel_chain_ip>'+ipv4+')[[:space:]]*(?:,[[:space:]]*'+hops+'[[:space:]]*){1,4}$'
+ selectel_map='map '+header+' $remna_selectel_client_ip {\n default 0.0.0.0;\n "~'+direct+'" $remna_selectel_direct_ip;\n "~'+chain+'" $remna_selectel_chain_ip;\n}\n'
  trusttext='# Selectel: client IP comes from the verified header map; no X-Real-IP rewriting.\n'
 if os.environ['PROVIDER'] in ('yandex','vk'):trusttext=trusttext.replace('real_ip_recursive on','real_ip_recursive off')
 text='# Managed by remna-tg installer.\ngeo $remote_addr $remna_tg_mobile_allowed {\n default 0;\n include /etc/nginx/remna-tg-mobile/ranges.conf;\n}\n'
 if is_selectel:text=selectel_map+text.replace('geo $remote_addr','geo $remna_selectel_client_ip')+'include /etc/nginx/remna-tg-mobile/selectel-cdn-peers.conf;\n'
+if is_selectel:
+ text+='map "$remna_selectel_peer:$remna_selectel_client_ip" $remna_selectel_unknown_peer { "~^0:" 1; "1:0.0.0.0" 1; default 0; }\n'
+ text+='map $http_x_forwarded_for $remna_selectel_last_hop { default 0.0.0.0; "~(?:^|,)[[:space:]]*(?<remna_selectel_last_ipv4>'+ipv4+')[[:space:]]*$" $remna_selectel_last_ipv4; }\n'
+ text+='log_format remna_selectel_peer_only "$realip_remote_addr\\n$remna_selectel_last_hop";\n'
 is_vk=os.environ['PROVIDER']=='vk'
 if is_vk:text+='include /etc/nginx/remna-tg-mobile/vk-cdn-peers.conf;\n'
 pattern=r'(location\s+(?:\^~\s+)?'+re.escape(os.environ['VPN_PATH'])+r'\s*\{)'
@@ -947,6 +1003,7 @@ if is_selectel:
    end+=1
   body=updated[match.end():end]
   body=body.replace('proxy_set_header X-Forwarded-For $remote_addr;','proxy_set_header X-Forwarded-For $remna_selectel_client_ip;').replace('proxy_set_header X-Real-IP $remote_addr;','proxy_set_header X-Real-IP $remna_selectel_client_ip;')
+  body=body.replace('access_log off;','access_log /var/log/nginx/remna-selectel-peers.log remna_selectel_peer_only if=$remna_selectel_unknown_peer;')
   updated=updated[:match.end()]+body+updated[end:]
 try:
  if is_vk:peers.write_text('geo $realip_remote_addr $remna_vk_cdn_peer {\n default 0;\n'+''.join(' '+ip+' 1;\n' for ip in ips)+'}\n');peers.chmod(0o644)
@@ -964,6 +1021,8 @@ except Exception:
  raise
 print('Фильтр включён. Резервная копия:',backup)
 PY
+ if [[ $PROVIDER == selectel ]]; then retire_stale_selectel_workers; fi
+ [[ ${1:-} != --verified-peers ]] || return 0
  cat >/etc/systemd/system/remna-mobile-update.service <<'UNIT'
 [Unit]
 Description=Update mobile operator IPv4 ranges
@@ -985,6 +1044,187 @@ WantedBy=timers.target
 UNIT
  systemctl daemon-reload; systemctl enable --now remna-mobile-update.timer
  info 'Фильтр работает только на VPN location. Проверьте VPN с мобильного интернета.'
+}
+
+ensure_selectel_worker_timeout() {
+ python3 - "$STATE" <<'PY'
+import pathlib,re,sys,subprocess,datetime
+state=pathlib.Path(sys.argv[1]);file=pathlib.Path('/etc/nginx/nginx.conf');old=file.read_text()
+if re.search(r'(?m)^\s*worker_shutdown_timeout\s+',old):raise SystemExit(0)
+backup=state/'backups'/('nginx-main-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%f'));backup.mkdir(parents=True,mode=0o700);(backup/'nginx.conf').write_text(old)
+try:
+ file.write_text('worker_shutdown_timeout 15s;\n'+old)
+ subprocess.run(['nginx','-t'],check=True)
+except Exception:
+ file.write_text(old);raise
+# Workers started before this directive existed have no graceful-exit deadline.
+(state/'retire-stale-nginx-workers').touch()
+PY
+}
+
+retire_stale_selectel_workers() {
+ [[ -f $STATE/retire-stale-nginx-workers ]] || return 0
+ python3 - "$STATE" <<'PY'
+import os,pathlib,signal,subprocess,sys,time
+state=pathlib.Path(sys.argv[1]);master=int(pathlib.Path('/run/nginx.pid').read_text())
+killed=set()
+for attempt in range(3):
+ # reload is asynchronous; wait for the old generation to acquire its shutdown title.
+ time.sleep(.25)
+ for line in subprocess.check_output(['ps','-eo','pid=,ppid=,args=']).decode().splitlines():
+  parts=line.strip().split(None,2)
+  if len(parts)==3 and int(parts[1])==master and int(parts[0]) not in killed and parts[2]=='nginx: worker process is shutting down':
+   try:os.kill(int(parts[0]),signal.SIGTERM)
+   except ProcessLookupError:pass
+   killed.add(int(parts[0]))
+(state/'retire-stale-nginx-workers').unlink(missing_ok=True)
+print('Старые соединения Nginx переведены на проверенную политику фильтра.')
+PY
+}
+
+sync_cdn_rkn_exceptions() {
+ [[ -f $STATE/rkn-installed ]] || return 0
+ export PROVIDER
+ python3 - "$STATE" <<'PY'
+import pathlib,json,subprocess,sys,os,datetime
+state=pathlib.Path(sys.argv[1]);file=pathlib.Path('/etc/rkn-guard/exceptions.json');before=file.read_bytes();entries=json.loads(before)
+ports=(80,443) if os.environ['PROVIDER']=='yandex' else ((80,) if os.environ['PROVIDER']=='vk' else (443,))
+for ip in json.loads((state/'trusted-cdn.json').read_text()):
+ for port in ports:
+  item={'ip':ip,'protocol':'tcp','port':port}
+  if item not in entries:entries.append(item)
+if entries==json.loads(before):raise SystemExit(0)
+config=pathlib.Path('/etc/rkn-guard-firewall.json');oldconfig=config.read_bytes()
+if json.loads(oldconfig).get('backend')!='nftables':raise SystemExit('Backend RKN изменён; исключения CDN не обновлены.')
+snapshot=subprocess.check_output(['nft','list','table','inet','rkn_guard'])
+backup=state/'backups'/('cdn-rkn-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%f'));backup.mkdir(parents=True,mode=0o700)
+(backup/'exceptions.json').write_bytes(before);(backup/'firewall.json').write_bytes(oldconfig);(backup/'table.nft').write_bytes(snapshot)
+try:
+ file.write_text(json.dumps(entries));file.chmod(0o600)
+ subprocess.run(['/usr/local/sbin/remna-cdn-rkn-refresh','--reapply'],check=True)
+except Exception:
+ file.write_bytes(before);config.write_bytes(oldconfig)
+ subprocess.run(['nft','-f','-'],input=b'delete table inet rkn_guard\n'+snapshot,check=True)
+ raise
+print('Исключения RKN для проверенных узлов CDN обновлены.')
+PY
+}
+
+install_selectel_peer_updates() {
+ [[ $PROVIDER == selectel ]] || return 0
+ install_selectel_probe
+ # Serialize the loaded functions: /dev/fd/63 is an exhausted pipe when launched via curl.
+ local saved=$STATE/selectel-maintenance.sh
+ {
+  printf '#!/usr/bin/env bash\nset -Eeuo pipefail\numask 077\n'
+  declare -p STATE CONFIG PROVIDER ORIGIN CDN PANEL_IP NODE_PORT BACKEND_PORT VPN_PATH NGINX_FILE TAG SITE_URL EMAIL MOBILE_SOURCE MOBILE_SHA VK_CDN_IPS_URL
+  declare -f load_config refresh_selectel_peers verify_cdn adopt_settings check_cdn_tls install_filter ensure_selectel_worker_timeout retire_stale_selectel_workers sync_cdn_rkn_exceptions info die settings ask validate_settings save_config confirm install_vk_cdn_helper
+  cat <<'SH'
+[[ $EUID == 0 && ${1:-} == --refresh-selectel ]] || exit 2
+exec 9>/run/lock/remna-selectel-refresh.lock
+flock -n 9 || exit 0
+load_config
+refresh_selectel_peers
+SH
+ } >"$saved.next"
+ bash -n "$saved.next"; chmod 700 "$saved.next"; mv -f "$saved.next" "$saved"
+ cat >/etc/systemd/system/remna-selectel-peers.service <<UNIT
+[Unit]
+Description=Verify new Selectel CDN peers and update protection
+After=network-online.target nginx.service
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $saved --refresh-selectel
+TimeoutStartSec=600
+UNIT
+ cat >/etc/systemd/system/remna-selectel-peers.timer <<'UNIT'
+[Unit]
+Description=Check observed unknown Selectel peers
+[Timer]
+OnActiveSec=20s
+OnUnitActiveSec=30s
+AccuracySec=5s
+[Install]
+WantedBy=timers.target
+UNIT
+ cat >/etc/logrotate.d/remna-selectel-peers <<'LOG'
+/var/log/nginx/remna-selectel-peers.log {
+ daily
+ maxsize 5M
+ rotate 2
+ missingok
+ notifempty
+ copytruncate
+ compress
+}
+LOG
+ systemctl daemon-reload; systemctl enable --now remna-selectel-peers.timer
+}
+
+install_selectel_probe() {
+ python3 - "$STATE" <<'PY'
+import pathlib,json,sys,re,secrets,subprocess,datetime
+state=pathlib.Path(sys.argv[1]);config=json.loads((state/'config.json').read_text());file=pathlib.Path(config['NGINX_FILE']);old=file.read_text();meta=state/'selectel-probe.json'
+previous=meta.read_bytes() if meta.exists() else None
+path=json.loads(previous).get('path','') if previous else ''
+if re.fullmatch(r'/_remna_selectel_probe_[a-f0-9]{32}',path) and ('location = '+path+' {') in old:raise SystemExit(0)
+path='/_remna_selectel_probe_'+secrets.token_hex(16)
+matches=[]
+for match in re.finditer(r'\bserver\s*\{',old):
+ end=match.end();depth=1
+ while end<len(old) and depth:
+  if old[end]=='{':depth+=1
+  elif old[end]=='}':depth-=1
+  end+=1
+ block=old[match.end():end]
+ if re.search(r'listen\s+[^;]*\b443\b',block) and config['ORIGIN'] in block:matches.append(match.end())
+if len(matches)!=1:raise SystemExit('Не удалось однозначно определить HTTPS server Selectel.')
+location='\n location = '+path+' { default_type text/plain; add_header Cache-Control "no-store" always; access_log off; return 200 "$realip_remote_addr|$http_x_forwarded_for|$http_x_real_ip\\n"; }\n'
+backup=state/'backups'/('selectel-probe-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S.%f'));backup.mkdir(parents=True,mode=0o700);(backup/'nginx.conf').write_text(old)
+try:
+ file.write_text(old[:matches[0]]+location+old[matches[0]:]);meta.write_text(json.dumps({'path':path}));meta.chmod(0o600)
+ subprocess.run(['nginx','-t'],check=True);subprocess.run(['systemctl','reload','nginx'],check=True)
+except Exception:
+ file.write_text(old)
+ if previous is None:meta.unlink(missing_ok=True)
+ else:meta.write_bytes(previous)
+ raise
+PY
+}
+
+refresh_selectel_peers() {
+ [[ $PROVIDER == selectel && -f /etc/nginx/conf.d/20-remna-tg-mobile.conf ]] || return 0
+ local pending
+ pending=$(python3 - "$STATE" <<'PY'
+import pathlib,json,sys,ipaddress,time
+state=pathlib.Path(sys.argv[1]);log=pathlib.Path('/var/log/nginx/remna-selectel-peers.log')
+if not log.exists():raise SystemExit(0)
+trusted=set(json.loads((state/'trusted-cdn.json').read_text()));cache=state/'selectel-peer-attempts.json';attempts=json.loads(cache.read_text()) if cache.exists() else {}
+with log.open('rb') as stream:
+ stream.seek(max(0,log.stat().st_size-65536));lines=stream.read().decode(errors='replace').splitlines()
+pending=[];now=time.time()
+for value in reversed(lines):
+ value=value.strip()
+ try:address=ipaddress.ip_address(value)
+ except ValueError:continue
+ if address.version!=4 or not address.is_global or address.is_multicast or value in trusted or value in pending or now-attempts.get(value,0)<120:continue
+ pending.append(value)
+ if len(pending)>=8:break
+if pending:
+ for value in pending:attempts[value]=now
+ cache.write_text(json.dumps({ip:t for ip,t in attempts.items() if now-t<3600}));cache.chmod(0o600)
+ file=state/'selectel-peer-candidates.json';file.write_text(json.dumps(pending));file.chmod(0o600)
+ print(len(pending))
+PY
+)
+ [[ -n $pending ]] || return 0
+ local before; before=$(cat "$STATE/trusted-cdn.json")
+ export SELECTEL_PEER_REFRESH=1
+ verify_cdn
+ [[ $(cat "$STATE/trusted-cdn.json") != "$before" ]] || return 0
+ install_filter --verified-peers
+ sync_cdn_rkn_exceptions
 }
 
 install_vk_cdn_helper() {
@@ -1200,6 +1440,7 @@ install_rkn() {
   [[ -x /usr/local/bin/rkn-guard ]] || die 'Отсутствует бинарный файл rkn-guard; сначала восстановите установку.'
   install_rkn_manager
   install_rkn_updates
+  sync_cdn_rkn_exceptions
   systemctl start rkn-guard-update.service
   rkn-guard firewall-status
   info 'Обновление RKN проверено. Управление: rkn; журнал: journalctl -u rkn-guard-update.service'
@@ -1313,6 +1554,7 @@ install_workflow() {
  if [[ $want_filter == 1 ]]; then install_filter --verified; filter_label=да; fi
  if [[ $want_rkn == 1 ]]; then install_rkn; rkn_label=да; fi
  if [[ $want_filter == 1 || $want_rkn == 1 ]]; then install_vk_cdn_updates; fi
+ if [[ $want_filter == 1 ]]; then install_selectel_peer_updates; fi
  show_instructions
  printf '\nГотово. Нода и CDN: установлены/проверены. Мобильный фильтр выбран: %s. rkn-guard выбран: %s.\n' "$filter_label" "$rkn_label"
 }
@@ -1326,7 +1568,7 @@ diagnostics() {
 }
 usage() {
  cat <<'HELP'
-Remnawave + CDN installer 1.2.1 — Yandex / VK Cloud / Selectel
+Remnawave + CDN installer 1.2.2 — Yandex / VK Cloud / Selectel
 Ubuntu 24.04 LTS, root, интерактивная SSH-сессия.
 Запуск: bash install-cdn-node.sh
 Также поддерживается bash <(curl -fsSL URL_ЭТОГО_ФАЙЛА).
@@ -1351,15 +1593,21 @@ main() {
    PROVIDER=${3:-vk}; provider_defaults
    ORIGIN=origin.example.com; CDN=cdn.example.com; PANEL_IP=203.0.113.10; TAG=${PROVIDER^^}_XHTTP_EXAMPLE
    generate_bundle "$2"; return ;;
-  ''|--instructions|--check|--verify-cdn|--rkn|--selectel-cert) ;;
+  ''|--instructions|--check|--verify-cdn|--rkn|--selectel-cert|--refresh-selectel) ;;
   *) die 'Неизвестный аргумент. Используйте --help.' ;;
  esac
  [[ $EUID == 0 ]] || die 'Запустите от root.'
+ if [[ ${1:-} == --refresh-selectel ]]; then
+  exec 9>/run/lock/remna-selectel-refresh.lock; flock -n 9 || return 0
+  load_config; refresh_selectel_peers; return
+ fi
  [[ -r /dev/tty ]] || die 'Нужна интерактивная SSH-сессия.'
  . /etc/os-release
  [[ $ID == ubuntu && $VERSION_ID == 24.04 ]] || die 'Поддерживается Ubuntu 24.04 LTS.'
  install -d -m 700 "$STATE" "$STATE/backups"
  exec 9>/run/lock/remna-tg-installer.lock; flock -n 9 || die 'Уже выполняется другой экземпляр.'
+ exec 8>/run/lock/remna-selectel-refresh.lock
+ if ! flock -n 8; then info 'Ожидание завершения фоновой проверки CDN…'; flock -w 120 8 || die 'Фоновая проверка CDN не завершилась; повторите запуск позже.'; fi
  packages; load_config
  case "${1:-}" in
   --instructions) show_instructions; return ;;
@@ -1376,6 +1624,8 @@ main() {
    wait_for_cdn --check-ip
    [[ $CDN_READY == 1 ]] || return 0
    if [[ -f /etc/nginx/conf.d/20-remna-tg-mobile.conf ]]; then install_filter --verified; fi
+   sync_cdn_rkn_exceptions
+   if [[ $PROVIDER == selectel && -f /etc/nginx/conf.d/20-remna-tg-mobile.conf ]]; then install_selectel_peer_updates; fi
    if [[ $PROVIDER == vk ]]; then install_vk_cdn_updates; fi
    return ;;
  esac

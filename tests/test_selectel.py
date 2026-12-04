@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import shlex
@@ -64,30 +65,93 @@ class DnsTests(unittest.TestCase):
             self.assertFalse((directory / 'validation').exists())
 
 
+class MaintenanceTests(unittest.TestCase):
+    def test_only_retiring_workers_of_the_current_master_are_signalled(self):
+        import pathlib
+        import signal
+        real_path = pathlib.Path
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = real_path(tmp)
+            (directory / 'nginx.pid').write_text('100')
+            (directory / 'retire-stale-nginx-workers').touch()
+            def mapped(value):return directory / 'nginx.pid' if str(value)=='/run/nginx.pid' else real_path(value)
+            processes=b'100 1 nginx: master process\n101 100 nginx: worker process\n102 100 nginx: worker process is shutting down\n103 999 nginx: worker process is shutting down\n'
+            with patch('pathlib.Path', side_effect=mapped), patch('subprocess.check_output', return_value=processes), patch('os.kill') as kill, patch('time.sleep'):
+                execute(blocks('retire_stale_selectel_workers')[0], [tmp])
+            kill.assert_called_once_with(102, signal.SIGTERM)
+            self.assertFalse((directory / 'retire-stale-nginx-workers').exists())
+
+    def test_only_new_public_peers_are_queued_and_failed_attempts_are_throttled(self):
+        import pathlib
+        real_path = pathlib.Path
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = real_path(tmp)
+            log = directory / 'peers.log'
+            log.write_text('10.0.0.1\n151.236.98.61\n8.8.8.8\n78.159.252.29\ninvalid\n')
+            (directory / 'trusted-cdn.json').write_text('["151.236.98.61"]')
+            (directory / 'selectel-peer-attempts.json').write_text('{"8.8.8.8":990}')
+            def mapped(value):
+                return log if str(value) == '/var/log/nginx/remna-selectel-peers.log' else real_path(value)
+            with patch('pathlib.Path', side_effect=mapped), patch('time.time', return_value=1000):
+                execute(blocks('refresh_selectel_peers')[0], [tmp])
+            self.assertEqual(json.loads((directory / 'selectel-peer-candidates.json').read_text()), ['78.159.252.29'])
+
+    def test_rkn_sync_failure_rolls_back_only_owned_rules(self):
+        import pathlib
+        real_path = pathlib.Path
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = real_path(tmp)
+            exception = directory / 'etc/rkn-guard/exceptions.json'
+            exception.parent.mkdir(parents=True)
+            exception.write_text('[{"ip":"8.8.8.8","protocol":"tcp","port":22}]')
+            config = directory / 'etc/rkn-guard-firewall.json'
+            config.write_text('{"backend":"nftables"}')
+            (directory / 'trusted-cdn.json').write_text('["151.236.98.61"]')
+            old = exception.read_bytes()
+            def mapped(value):
+                return directory / str(value).lstrip('/') if str(value).startswith('/etc/') else real_path(value)
+            def run(args, **kwargs):
+                if '--reapply' in args:raise RuntimeError('failed apply')
+                return subprocess.CompletedProcess(args, 0)
+            with patch('pathlib.Path', side_effect=mapped), patch('subprocess.check_output', return_value=b'table inet rkn_guard {}\n'), patch('subprocess.run', side_effect=run) as commands:
+                with self.assertRaises(RuntimeError):execute(blocks('sync_cdn_rkn_exceptions')[0], [tmp], {'PROVIDER':'selectel'})
+            self.assertEqual(exception.read_bytes(), old)
+            self.assertEqual(commands.call_args_list[-1].args[0], ['nft', '-f', '-'])
+            self.assertTrue(commands.call_args_list[-1].kwargs['input'].startswith(b'delete table inet rkn_guard\n'))
+
+
 class TlsTests(unittest.TestCase):
     def test_selectel_shield_chain_ignores_forged_x_real_ip(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             config = directory / 'site.conf'
-            config.write_text('server { listen 443 ssl; server_name origin.example.com; location / { return 200; } }\n')
+            fixed_probe='/_remna_selectel_probe_'+'a'*32
+            config.write_text('server { listen 443 ssl; server_name origin.example.com; location = '+fixed_probe+' { return 200; } location / { return 200; } }\n')
+            (directory / 'selectel-probe.json').write_text(json.dumps({'path':fixed_probe}))
             original = config.read_bytes()
+            (directory / 'selectel-peer-candidates.json').write_text('["78.159.252.29"]')
             def run(args, **kwargs):
                 if args[0] != 'curl':return subprocess.CompletedProcess(args, 0)
                 if args[-1].startswith('https://origin.example.com/'):
                     return subprocess.CompletedProcess(args, 0, '13.143.129.166|||\n', '')
                 forwarded = '13.143.129.166, 151.236.112.29'
+                if any(str(arg).endswith(':78.159.252.29') for arg in args):forwarded = '13.143.129.166'
                 real = '13.143.129.166'
                 if 'X-Forwarded-For: 8.8.8.8, 1.1.1.1' in args:forwarded = '8.8.8.8, 1.1.1.1, ' + forwarded
                 if 'X-Real-IP: 8.8.4.4' in args:real = '8.8.4.4'
                 return subprocess.CompletedProcess(args, 0, '78.159.252.29|' + forwarded + '|' + real, '')
             env = dict(ORIGIN='origin.example.com', CDN='cdn.example.com', NGINX_FILE=str(config), PROVIDER='selectel')
-            with patch('socket.getaddrinfo', return_value=[(2, 1, 6, '', ('151.236.112.29', 443))]), patch('subprocess.run', side_effect=run):
+            real_path = Path
+            def mapped(value):return directory / 'no-live-peer-log' if str(value)=='/var/log/nginx/remna-selectel-peers.log' else real_path(value)
+            with patch('pathlib.Path', side_effect=mapped), patch('socket.getaddrinfo', return_value=[(2, 1, 6, '', ('151.236.112.29', 443))]), patch('subprocess.run', side_effect=run) as commands:
                 execute(blocks('verify_cdn')[0], [tmp], env)
+            self.assertFalse(any(call.args[0][0] in ('nginx','systemctl') for call in commands.call_args_list))
             policy = json.loads((directory / 'cdn-ip-policy.json').read_text())
             self.assertEqual(policy['header'], 'X-Forwarded-For')
             self.assertEqual(policy['tail'], 1)
-            self.assertEqual(policy['source_peers'], ['78.159.252.29'])
-            self.assertEqual(json.loads((directory / 'trusted-cdn.json').read_text()), ['78.159.252.29'])
+            self.assertEqual(policy['tails'], [0, 1])
+            self.assertEqual(policy['source_peers'], ['151.236.112.29', '78.159.252.29'])
+            self.assertEqual(json.loads((directory / 'trusted-cdn.json').read_text()), ['151.236.112.29', '78.159.252.29'])
             self.assertEqual(config.read_bytes(), original)
 
 
@@ -119,8 +183,8 @@ class SelectelFilterIntegrationTests(unittest.TestCase):
                     port = sock.getsockname()[1]
                 site = directory / 'site.conf'
                 site.write_text('server {\n listen 127.0.0.1:'+str(port)+';\n location ^~ /vpn/ {\n proxy_pass http://127.0.0.1:'+str(backend.server_port)+';\n proxy_set_header X-Real-IP $remote_addr;\n proxy_set_header X-Forwarded-For $remote_addr;\n }\n}\n')
-                (directory / 'trusted-cdn.json').write_text('["127.0.0.1"]')
-                (directory / 'cdn-ip-policy.json').write_text('{"provider":"selectel","header":"X-Forwarded-For","tail":1,"source_peers":["127.0.0.1"]}')
+                (directory / 'trusted-cdn.json').write_text('["127.0.0.1","151.236.112.29"]')
+                (directory / 'cdn-ip-policy.json').write_text('{"provider":"selectel","header":"X-Forwarded-For","tail":1,"source_peers":["127.0.0.1","151.236.112.29"]}')
                 def mapped(value):
                     value = str(value)
                     return directory / value.lstrip('/') if value.startswith('/etc/') else real_path(value)
@@ -155,6 +219,9 @@ class SelectelFilterIntegrationTests(unittest.TestCase):
                     self.assertEqual(get('1.1.1.1, 8.8.8.8, 151.236.112.29', '1.1.1.1'), 403)
                     self.assertEqual(get('8.8.8.8, 151.236.112.29', '1.1.1.1'), 403)
                     self.assertEqual(get('', '1.1.1.1'), 403)
+                    self.assertEqual(get('1.1.1.1'), 204)
+                    # A new carrier CDN hop must fail closed until authenticated by the maintenance task.
+                    self.assertEqual(get('8.8.8.8, 1.1.1.1'), 403)
                 finally:
                     process.terminate()
                     process.communicate(timeout=5)
@@ -284,6 +351,52 @@ echo REUSED
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('REUSED', result.stdout)
         self.assertNotIn('UNEXPECTED', result.stdout)
+
+    def test_maintenance_snapshot_survives_process_substitution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for name in ('state', 'etc/systemd/system', 'etc/logrotate.d', 'locks'):
+                (directory / name).mkdir(parents=True, exist_ok=True)
+            (directory / 'config.json').write_text('{}')
+            body = re.split(r'\n[a-z_]+\(\) \{', SOURCE.split('\ninstall_selectel_peer_updates() {', 1)[1], maxsplit=1)[0]
+            body = 'install_selectel_peer_updates() {' + body.replace('/etc/', tmp+'/etc/')
+            text = 'STATE='+shlex.quote(str(directory/'state'))+'\nCONFIG='+shlex.quote(str(directory/'config.json'))+'''\nPROVIDER=selectel
+systemctl() { :; }
+install_selectel_probe() { :; }
+refresh_selectel_peers() { echo WORKER_OK; }
+'''+body+'''
+install_selectel_peer_updates
+bash -n "$STATE/selectel-maintenance.sh"
+'''
+            # Source through a pipe, like bash <(curl ...), then generate the worker after EOF.
+            result = subprocess.run(['bash','-c','source <(cat '+shlex.quote(str(ROOT/'install-cdn-node.sh'))+')\n'+text], capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            generated = (directory / 'state/selectel-maintenance.sh').read_text()
+            self.assertIn('WORKER_OK', generated)
+            self.assertIn('sync_cdn_rkn_exceptions', generated)
+            self.assertGreater(len(generated), 10000)
+
+    def test_unconfirmed_candidate_does_not_reload_or_reapply_filter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory=Path(tmp)
+            (directory / 'etc/nginx/conf.d').mkdir(parents=True)
+            (directory / 'etc/nginx/conf.d/20-remna-tg-mobile.conf').touch()
+            (directory / 'var/log/nginx').mkdir(parents=True)
+            (directory / 'var/log/nginx/remna-selectel-peers.log').write_text('8.8.8.8\n')
+            (directory / 'trusted-cdn.json').write_text('["151.236.98.61"]')
+            body=SOURCE.split('\nrefresh_selectel_peers() {',1)[1].split('\ninstall_vk_cdn_helper() {',1)[0]
+            body='refresh_selectel_peers() {'+body.replace('/etc/',tmp+'/etc/').replace('/var/log/',tmp+'/var/log/')
+            text='STATE='+shlex.quote(tmp)+'\nPROVIDER=selectel\n'+body+'''
+verify_cdn() { return 0; }
+install_filter() { echo UNEXPECTED; return 90; }
+sync_cdn_rkn_exceptions() { echo UNEXPECTED; return 90; }
+refresh_selectel_peers
+echo STABLE
+'''
+            result=self.bash(text)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertIn('STABLE',result.stdout)
+            self.assertNotIn('UNEXPECTED',result.stdout)
 
 
 if __name__ == '__main__':
