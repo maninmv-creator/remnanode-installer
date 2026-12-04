@@ -66,8 +66,8 @@ class ConfigTests(unittest.TestCase):
                 directory = Path(tmp)
                 execute(blocks('write_nginx')[0], env=self.environment(provider, directory))
                 config = (directory / 'site.conf').read_text()
-                self.assertEqual(config.count('proxy_pass http://127.0.0.1:5447;'), 2 if provider == 'vk' else 1)
-                self.assertEqual('return 301' in config, provider != 'vk')
+                self.assertEqual(config.count('proxy_pass http://127.0.0.1:5447;'), 2 if provider in ('vk', 'yandex') else 1)
+                self.assertEqual('return 301' in config, provider == 'selectel')
                 self.assertIn('ssl_certificate /etc/letsencrypt/live/origin.example.com/fullchain.pem;', config)
 
     def test_filter_both_ports_idempotent_and_rollback(self):
@@ -89,7 +89,7 @@ class ConfigTests(unittest.TestCase):
                     first = (directory / 'site.conf').read_text()
                     execute(blocks('install_filter')[-1], [tmp], env)
                     self.assertEqual(first, (directory / 'site.conf').read_text())
-                    count = 2 if provider == 'vk' else 1
+                    count = 2 if provider in ('vk', 'yandex') else 1
                     self.assertEqual(first.count('# remna-tg-mobile-gate'), count)
                     self.assertEqual(first.count('include /etc/nginx/remna-tg-mobile/trusted-realip.conf;'), count)
                     if provider == 'vk':

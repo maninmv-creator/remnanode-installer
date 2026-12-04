@@ -4,7 +4,7 @@
 # Optional scanner protection: Flecksis/rkn-guard (MIT), pinned release.
 set -Eeuo pipefail
 umask 077
-VERSION=1.1.0
+INSTALLER_VERSION=1.2.0
 PROVIDER=vk
 # Retain existing state and service paths for Yandex/Selectel installations.
 STATE=/var/lib/remna-tg-installer
@@ -105,7 +105,7 @@ settings() {
  ask BACKEND_PORT 'Локальный порт Xray' "$BACKEND_PORT"
  ask VPN_PATH 'Путь XHTTP' "$VPN_PATH"
  TAG=${TAG:-${PROVIDER^^}_XHTTP_$(printf '%s' "$ORIGIN" | tr '.-' '__')}
- validate_settings
+ validate_settings || return $?
  save_config
 }
 packages() {
@@ -179,15 +179,17 @@ if os.environ['PROVIDER']=='selectel':
 «Выпустить SSL-сертификат». Выберите ресурс и нажмите «Выпустить».
 Для штатного выпуска используйте проверку, которую предлагает Selectel.
 
-Вариант из инструкции с внешним Certbot — выпуск через DNS-01 и загрузка
-собственного сертификата. Запустите на сервере с Certbot:
-  certbot certonly --manual --preferred-challenges dns -d {d['CDN']}
-Добавьте у DNS-провайдера TXT для _acme-challenge.{d['CDN']} со свежим значением
-из текущего запуска Certbot. Если DNS-панель сама дописывает зону example.com
-и домен — cdn.example.com, в поле имени укажите _acme-challenge.cdn.
-Дождитесь появления TXT в публичном DNS и только затем продолжите в Certbot.
-Файлы validation и issue.log из примера относятся к отдельному скрипту.
-Обычный Certbot показывает значение в терминале и не создаёт эти файлы.
+Вариант со своим сертификатом: установщик предложит найти действующий сертификат
+и соответствующий приватный ключ либо выпустить новый через DNS-01.
+Этот шаг можно вызвать отдельно: bash install-cdn-node.sh --selectel-cert
+При новом выпуске актуальный TXT выводится в терминале. Скрипт покажет полное имя
+_acme-challenge.{d['CDN']} и короткий хост для указанной вами DNS-зоны.
+Он дождётся этого значения на 1.1.1.1 и 8.8.8.8 до продолжения Certbot.
+Значение заявки: /opt/domen-cert-dns/{d['CDN']}/validation
+Журнал: /opt/domen-cert-dns/{d['CDN']}/issue.log
+При повторной установке выберите существующий сертификат, чтобы не создавать
+новую заявку. Старый TXT не заменяет проверку новой заявки и не используется повторно.
+Можно также пропустить локальный выпуск, если сертификат обслуживает Selectel.
 Загрузите fullchain.pem и privkey.pem для {d['CDN']} через «Загрузить собственный
 сертификат» в Selectel. При ручном DNS-01 запланируйте повторный выпуск
 и загрузку обновлённого сертификата до истечения срока.
@@ -550,8 +552,152 @@ COMPOSE
  info 'Нода и сайт установлены. Xray начнёт слушать backend после применения профиля в панели.'
 }
 
+find_selectel_certificate() {
+ python3 - "$CDN" <<'PY'
+import pathlib,subprocess,sys
+domain=sys.argv[1]
+for cert in sorted(pathlib.Path('/etc/letsencrypt/live').glob('*/fullchain.pem')):
+ key=cert.with_name('privkey.pem')
+ if not key.is_file():continue
+ try:
+  hostcheck=subprocess.check_output(['openssl','x509','-in',str(cert),'-noout','-checkhost',domain],stderr=subprocess.DEVNULL).decode()
+  if 'does match certificate' not in hostcheck:continue
+  subprocess.run(['openssl','x509','-in',str(cert),'-noout','-checkend','0'],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+  public=subprocess.check_output(['openssl','x509','-in',str(cert),'-pubkey','-noout'],stderr=subprocess.DEVNULL)
+  private_public=subprocess.check_output(['openssl','pkey','-in',str(key),'-pubout','-passin','pass:'],stderr=subprocess.DEVNULL)
+  if public!=private_public:continue
+ except subprocess.CalledProcessError:continue
+ print(cert);print(key);break
+PY
+}
+
+install_selectel_dns_hook() {
+ local certdir=$1
+ cat >"$certdir/auth-hook.py" <<'PY'
+#!/usr/bin/env python3
+"""Display this ACME request's TXT and wait until both public resolvers see it."""
+import json,os,pathlib,shlex,subprocess,sys
+
+def visible(name,value,resolver):
+ result=subprocess.run(['dig','@'+resolver,'+short','+time=4','+tries=1','TXT',name],capture_output=True,text=True,timeout=8)
+ if result.returncode:return False
+ # DNS may split a TXT value across adjacent quoted strings.
+ return any(line.lstrip().startswith('"') and ''.join(shlex.split(line))==value for line in result.stdout.splitlines())
+
+def authenticate(directory,reader,tty):
+ settings=json.loads((directory/'settings.json').read_text())
+ domain=os.environ.get('CERTBOT_DOMAIN') or os.environ.get('CERTBOT_IDENTIFIER')
+ value=os.environ.get('CERTBOT_VALIDATION','')
+ if domain!=settings['domain'] or not value:raise SystemExit('Домен проверки Certbot не совпадает с текущей заявкой.')
+ name='_acme-challenge.'+domain
+ short=name[:-len(settings['zone'])-1] if name.endswith('.'+settings['zone']) else name
+ (directory/'validation').write_text(value+'\n');(directory/'validation').chmod(0o600)
+ (directory/'challenge.json').write_text(json.dumps({'domain':domain,'record':name,'value':value,'status':'pending'}))
+ tty.write('\nДобавьте TXT в DNS:\nТип: TXT\nПолное имя: '+name+'\nХост в зоне '+settings['zone']+': '+short+'\nЗначение: '+value+'\nФайл текущего значения: '+str(directory/'validation')+'\n')
+ while True:
+  tty.write('\nСохраните TXT в DNS. Enter — проверить его появление; 0 — отменить выпуск: ');tty.flush()
+  answer=reader.readline()
+  if not answer or answer.strip()=='0':raise SystemExit('Выпуск отменён. При следующем запросе TXT может измениться.')
+  found=[]
+  for resolver in ('1.1.1.1','8.8.8.8'):
+   try:ok=visible(name,value,resolver)
+   except (OSError,ValueError,subprocess.TimeoutExpired):ok=False
+   if ok:found.append(resolver)
+  if len(found)==2:
+   tty.write('Оба DNS-резолвера видят текущий TXT. Продолжаем проверку Certbot.\n');tty.flush();return
+  tty.write('Текущий TXT ещё не виден на обоих резолверах. Certbot не продолжен; код остаётся прежним.\nПроверьте имя записи, DNS-зону и дождитесь распространения.\n')
+
+if __name__=='__main__':
+ directory=pathlib.Path(__file__).resolve().parent
+ try:
+  reader=open('/dev/tty','r');writer=open('/dev/tty','w',buffering=1)
+ except OSError:raise SystemExit('Для ручного DNS-01 нужен интерактивный терминал. Повторите --selectel-cert через SSH.') from None
+ with reader,writer:authenticate(directory,reader,writer)
+PY
+ chmod 700 "$certdir/auth-hook.py"
+}
+
+selectel_certificate_step() {
+ [[ $PROVIDER == selectel ]] || return 0
+ local existing=() choice default=2 certdir="/opt/domen-cert-dns/$CDN" zone acme=()
+ mapfile -t existing < <(find_selectel_certificate)
+ info "Сертификат клиентского домена Selectel: $CDN"
+ if [[ ${#existing[@]} == 2 ]]; then
+  info "Найден действующий сертификат и соответствующий ключ: ${existing[0]}"
+  default=1
+ fi
+ printf '%s\n' '1) Использовать найденный действующий сертификат и ключ (без нового TXT)' \
+  '2) Выпустить новый через DNS-01: показать TXT и дождаться его появления' \
+  '3) Сертификат уже настроен в Selectel / выпустить в панели Selectel (локальный не нужен)' \
+  '0) Отмена'
+ while true; do
+  ask choice 'Нужен выпуск сертификата или использовать существующий?' "$default"
+  case "$choice" in
+   1)
+    [[ ${#existing[@]} == 2 ]] || { info 'Подходящего действующего сертификата с ключом не найдено. Выберите 2 или 3.'; continue; }
+    break ;;
+   2)
+    zone=${CDN#*.}; ask zone 'DNS-зона в панели (для radiofast1.krtsdm.ru — krtsdm.ru)' "$zone"
+    python3 - "$CDN" "$zone" <<'PY'
+import re,sys
+domain,zone=sys.argv[1:]
+if not re.fullmatch(r'[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?',zone) or not (domain==zone or domain.endswith('.'+zone)):
+ raise SystemExit('DNS-зона должна совпадать с доменом или быть его родительской зоной.')
+PY
+    apt-get install -y -qq certbot dnsutils
+    install -d -m 700 /opt/domen-cert-dns "$certdir"
+    backup "$certdir/validation"; backup "$certdir/challenge.json"
+    rm -f "$certdir/validation" "$certdir/challenge.json"
+    python3 - "$certdir/settings.json" "$CDN" "$zone" <<'PY'
+import json,pathlib,sys
+p=pathlib.Path(sys.argv[1]);p.write_text(json.dumps({'domain':sys.argv[2],'zone':sys.argv[3]}));p.chmod(0o600)
+PY
+    install_selectel_dns_hook "$certdir"
+    if [[ -n $EMAIL ]]; then acme=(--email "$EMAIL"); else acme=(--register-unsafely-without-email); fi
+    info 'Новый TXT будет показан ниже. Пока эта заявка открыта, используйте только её значение.'
+    if certbot certonly --manual --preferred-challenges dns --manual-auth-hook "$certdir/auth-hook.py" \
+      --non-interactive --agree-tos "${acme[@]}" --cert-name "$CDN" -d "$CDN" --force-renewal 2>&1 | tee -a "$certdir/issue.log"; then
+     printf 'issued\n' >"$certdir/status"
+    else
+     printf 'failed\n' >"$certdir/status"
+     die "Сертификат не выпущен. Журнал: $certdir/issue.log. Старый TXT нельзя переносить в новую заявку."
+    fi
+    mapfile -t existing < <(find_selectel_certificate)
+    [[ ${#existing[@]} == 2 ]] || die 'После выпуска не найден действующий сертификат с соответствующим ключом.'
+    break ;;
+   3) info 'Локальный выпуск пропущен. В Selectel привяжите сертификат к этому персональному домену.'; return ;;
+   0) die 'Шаг сертификата отменён. Настройки ноды сохранены.' ;;
+   *) info 'Выберите 0, 1, 2 или 3.' ;;
+  esac
+ done
+ printf '\nДля загрузки в Selectel:\nСертификат (полная цепочка): %s\nПриватный ключ: %s\n' "${existing[0]}" "${existing[1]}"
+ openssl x509 -in "${existing[0]}" -noout -dates
+ info "Selectel → Сертификаты для CDN-ресурсов → Загрузить собственный сертификат. Затем ресурс $CDN → Сертификаты → Раздача по HTTPS через CNAME → выбрать загруженный сертификат. Дождитесь ACTIVE."
+ info 'Ручной DNS-01 требует вашего участия при продлении и повторной загрузки в Selectel.'
+}
+
+check_cdn_tls() {
+ export CDN PROVIDER
+ python3 - <<'PY'
+import os,socket,ssl
+domain=os.environ['CDN'];provider=os.environ['PROVIDER']
+try:ips=sorted({x[4][0] for x in socket.getaddrinfo(domain,443,socket.AF_INET,socket.SOCK_STREAM)})
+except socket.gaierror:raise SystemExit('DNS не вернул IPv4 CDN '+domain+'. Проверьте CNAME и дождитесь обновления DNS.') from None
+if not ips or len(ips)>16:raise SystemExit('Неожиданный список IPv4 CDN; Nginx и доверие не изменены.')
+context=ssl.create_default_context()
+for ip in ips:
+ try:
+  with socket.create_connection((ip,443),timeout=10) as raw:
+   with context.wrap_socket(raw,server_hostname=domain):pass
+ except (OSError,ssl.SSLError) as error:
+  hint=('В Selectel загрузите/выпустите сертификат для '+domain+', включите «Раздача по HTTPS через CNAME», выберите сертификат и дождитесь ACTIVE.' if provider=='selectel' else 'Проверьте сертификат клиентского домена в кабинете CDN.')
+  raise SystemExit('Не пройдена проверка TLS CDN '+domain+' на '+ip+': '+str(error)+'\n'+hint+'\nПроверка IP не начата. Nginx и доверенные адреса не изменены. После исправления повторите --verify-cdn.') from None
+print('Сертификат CDN проверен на всех текущих IPv4:',len(ips))
+PY
+}
+
 adopt_settings() {
- if [[ -z $ORIGIN || -z $CDN || -z $PANEL_IP ]]; then settings; fi
+ if [[ -z $ORIGIN || -z $CDN || -z $PANEL_IP ]]; then settings || return $?; fi
  if [[ -z $NGINX_FILE ]]; then ask NGINX_FILE 'Полный путь существующего файла Nginx с VPN location' "/etc/nginx/sites-available/$ORIGIN"; fi
  python3 - "$NGINX_FILE" "$VPN_PATH" <<'PY'
 import pathlib,sys,re
@@ -559,12 +705,14 @@ p=pathlib.Path(sys.argv[1]).resolve()
 if not p.is_relative_to('/etc/nginx') or not p.is_file():raise SystemExit('Нужен существующий файл внутри /etc/nginx.')
 if not re.search(r'location\s+(?:\^~\s+)?'+re.escape(sys.argv[2])+r'\s*\{',p.read_text()):raise SystemExit('В конфигурации не найден нужный VPN location.')
 PY
+ [[ $? == 0 ]] || return 1
  save_config
 }
 
 verify_cdn() {
- adopt_settings
- if [[ $PROVIDER == vk ]]; then install_vk_cdn_helper; fi
+ adopt_settings || return $?
+ check_cdn_tls || return $?
+ if [[ $PROVIDER == vk ]]; then install_vk_cdn_helper || return $?; fi
  export ORIGIN CDN VPN_PATH NGINX_FILE PROVIDER VK_CDN_IPS_URL
  python3 - "$STATE" <<'PY'
 import pathlib,os,json,secrets,subprocess,urllib.request,socket,ipaddress
@@ -601,8 +749,13 @@ for m in re.finditer(r'\bserver\s*\{',original):
 expected=(1,2) if os.environ['PROVIDER']=='yandex' else (1,)
 if len(matches) not in expected:raise SystemExit('Не удалось найти server источника для проверки CDN: '+str(len(matches)))
 trusted=set()
+class ProbeError(RuntimeError):pass
 def curl(url,*args):
- return subprocess.check_output(['curl','--disable','-fsS','--retry','3','--retry-all-errors','--retry-delay','1','--retry-max-time','30','--connect-timeout','5','--max-time','15',*args,url],stderr=subprocess.DEVNULL).decode().strip()
+ result=subprocess.run(['curl','--disable','-fsS','--retry','3','--retry-all-errors','--retry-delay','1','--retry-max-time','30','--connect-timeout','5','--max-time','15',*args,url],capture_output=True,text=True)
+ if result.returncode:
+  hint=' Проверьте привязку сертификата клиентского домена к CDN.' if result.returncode==60 else ' Проверьте доступность origin/CDN, протокол источника и кеш.'
+  raise ProbeError('Проверка '+url+' не выполнена: curl '+str(result.returncode)+'. '+result.stderr.strip()+hint+' Конфигурация Nginx будет восстановлена.')
+ return result.stdout.strip()
 try:
  updated=original
  for offset in sorted(matches,reverse=True):updated=updated[:offset]+'\n'+location+updated[offset:]
@@ -639,6 +792,8 @@ try:
   trusted=official
  f=state/'trusted-cdn.json';f.write_text(json.dumps(sorted(trusted)));f.chmod(0o600)
  print('Проверка передачи реального IP пройдена. Доверенных адресов CDN:',len(trusted))
+except ProbeError as error:
+ raise SystemExit(str(error)) from None
 finally:
  p.write_text(original);subprocess.run(['nginx','-t'],check=True);subprocess.run(['systemctl','reload','nginx'],check=True)
 PY
@@ -1055,14 +1210,33 @@ show_instructions() {
   printf '\nВсе инструкции и JSON сохранены в %s\n' "$BUNDLE"
  else info 'Параметры ноды ещё не заданы. Для установки ноды выберите пункт 1.'; fi
 }
+wait_for_cdn() {
+ local answer
+ CDN_READY=0
+ while true; do
+  read -r -p 'После настройки DNS, сертификата и кеша нажмите Enter для проверки CDN (0 — сохранить и выйти): ' answer </dev/tty || return 0
+  if [[ $answer == 0 ]]; then info 'Настройка приостановлена. Нода сохранена; защиту можно продолжить повторным запуском.'; return 0; fi
+  if [[ ${1:-} == --check-ip ]]; then
+   if ! verify_cdn; then info 'Проверка CDN не пройдена. Исправьте указанные настройки и нажмите Enter для повторной проверки.'; continue; fi
+  else
+   if ! check_cdn_tls; then info 'Исправьте сертификат или DNS в кабинете CDN и повторите проверку.'; continue; fi
+  fi
+  if ! curl --disable -fsS --connect-timeout 5 --max-time 15 "https://$ORIGIN/" >/dev/null; then
+   info "Источник https://$ORIGIN/ недоступен. Проверьте DNS источника, Nginx и сертификат; затем повторите проверку."; continue
+  fi
+  if ! curl --disable -fsS --connect-timeout 5 --max-time 15 "https://$CDN/" >/dev/null; then
+   info "CDN https://$CDN/ недоступен. Проверьте персональный домен, привязку сертификата, HTTPS через CNAME и статус ACTIVE; затем повторите проверку."; continue
+  fi
+  CDN_READY=1
+  info 'Источник, сертификат CDN и передача запросов проверены.'
+  return 0
+ done
+}
 configure_cdn_step() {
  show_instructions
+ selectel_certificate_step
  info "Создайте ресурс в кабинете $PROVIDER по инструкции выше."
- read -r -p 'После настройки DNS, сертификата и отключения кеша нажмите Enter для проверки CDN: ' _ </dev/tty
- if [[ ${1:-} == --check-ip ]]; then verify_cdn; fi
- curl -fsS --max-time 15 "https://$ORIGIN/" >/dev/null
- curl -fsS --max-time 15 "https://$CDN/" >/dev/null
- info 'Источник и CDN проверены по HTTPS.'
+ wait_for_cdn "${1:-}"
 }
 install_workflow() {
  local want_filter want_rkn filter_label=нет rkn_label=нет choice
@@ -1081,6 +1255,7 @@ install_workflow() {
  choose_component want_rkn 'Установить rkn-guard'
  install_node
  if [[ $want_filter == 1 || $want_rkn == 1 ]]; then configure_cdn_step --check-ip; else configure_cdn_step; fi
+ [[ $CDN_READY == 1 ]] || return 0
  if [[ $want_filter == 1 ]]; then install_filter --verified; filter_label=да; fi
  if [[ $want_rkn == 1 ]]; then install_rkn; rkn_label=да; fi
  if [[ $want_filter == 1 || $want_rkn == 1 ]]; then install_vk_cdn_updates; fi
@@ -1097,7 +1272,7 @@ diagnostics() {
 }
 usage() {
  cat <<'HELP'
-Remnawave + CDN installer 1.1.0 — Yandex / VK Cloud / Selectel
+Remnawave + CDN installer 1.2.0 — Yandex / VK Cloud / Selectel
 Ubuntu 24.04 LTS, root, интерактивная SSH-сессия.
 Запуск: bash install-cdn-node.sh
 Также поддерживается bash <(curl -fsSL URL_ЭТОГО_ФАЙЛА).
@@ -1105,6 +1280,7 @@ Ubuntu 24.04 LTS, root, интерактивная SSH-сессия.
 --render-example DIR [yandex|vk|selectel]    JSON и инструкции без установки (по умолчанию vk)
 --instructions          показать сохранённые инструкции и JSON
 --check                 диагностика установленной ноды
+--selectel-cert         выпуск DNS-01 либо выбор существующего сертификата Selectel
 --rkn                   установить или проверить обновление RKN для этой ноды
 --verify-cdn            повторить проверку CDN и обновить установленный фильтр
 Один пункт установки: «Установить ноду с CDN и защитой».
@@ -1121,7 +1297,7 @@ main() {
    PROVIDER=${3:-vk}; provider_defaults
    ORIGIN=origin.example.com; CDN=cdn.example.com; PANEL_IP=203.0.113.10; TAG=${PROVIDER^^}_XHTTP_EXAMPLE
    generate_bundle "$2"; return ;;
-  ''|--instructions|--check|--verify-cdn|--rkn) ;;
+  ''|--instructions|--check|--verify-cdn|--rkn|--selectel-cert) ;;
   *) die 'Неизвестный аргумент. Используйте --help.' ;;
  esac
  [[ $EUID == 0 ]] || die 'Запустите от root.'
@@ -1134,19 +1310,23 @@ main() {
  case "${1:-}" in
   --instructions) show_instructions; return ;;
   --check) diagnostics; return ;;
+  --selectel-cert)
+   [[ $PROVIDER == selectel && -n $CDN ]] || die 'Нужны сохранённые настройки Selectel и клиентский домен.'
+   selectel_certificate_step; return ;;
   --rkn)
    [[ -f $CONFIG ]] || die 'Сначала настройте ноду через установщик.'
    install_rkn
    if [[ $PROVIDER == vk ]]; then install_vk_cdn_updates; fi
    return ;;
   --verify-cdn)
-   verify_cdn
+   wait_for_cdn --check-ip
+   [[ $CDN_READY == 1 ]] || return 0
    if [[ -f /etc/nginx/conf.d/20-remna-tg-mobile.conf ]]; then install_filter --verified; fi
    if [[ $PROVIDER == vk ]]; then install_vk_cdn_updates; fi
    return ;;
  esac
  while true; do
-  printf '\n=== Remnawave + CDN %s ===\n1) Установить ноду с CDN и защитой\n0) Выход\n' "$VERSION"
+  printf '\n=== Remnawave + CDN %s ===\n1) Установить ноду с CDN и защитой\n0) Выход\n' "$INSTALLER_VERSION"
   local choice; ask choice 'Выбор' 1
   case "$choice" in
    1)
